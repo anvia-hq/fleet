@@ -9,7 +9,10 @@ use fleet_core::{
     CoreError, DiffKind, ResourceLimits, SandboxConfig, SandboxSource, VmDriver, WorkspaceMountMode,
 };
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
-use fleet_proto::{ExecRequest, OwnerId, SandboxId, WorkspaceId};
+use fleet_proto::{
+    ExecEvent, ExecRequest, FsEntryKind, MAX_FS_PAYLOAD_BYTES, OwnerId, SandboxId, SnapshotId,
+    WorkspaceId,
+};
 use fleet_storage::LocalStorageDriver;
 use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver};
 use serde::Serialize;
@@ -79,6 +82,41 @@ enum Command {
         action: ImageCommand,
     },
 
+    /// Manage instant copy-on-write disk snapshots and lineage.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCommand,
+    },
+
+    /// Fork a new sandbox from an existing immutable snapshot via CoW cloning.
+    Fork {
+        snapshot_id: SnapshotId,
+
+        #[arg(long)]
+        id: Option<SandboxId>,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long, default_value_t = 2)]
+        cpu: u8,
+
+        #[arg(long, default_value_t = 512)]
+        mem: u32,
+
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+
+        #[arg(long)]
+        idle_timeout_ms: Option<u64>,
+    },
+
+    /// Read, write, or list files inside a sandbox's isolated CoW workspace.
+    Fs {
+        #[command(subcommand)]
+        action: FsCommand,
+    },
+
     /// Create and start a persistent sandbox tracked in SQLite WAL state.
     Create {
         #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
@@ -131,6 +169,10 @@ enum Command {
         #[arg(long)]
         timeout_ms: Option<u64>,
 
+        /// Stream output chunks and final exit status as newline-delimited JSON events.
+        #[arg(long)]
+        ndjson: bool,
+
         #[arg(required = true, last = true)]
         cmd: Vec<String>,
     },
@@ -182,7 +224,7 @@ enum Command {
         force: bool,
     },
 
-    /// Reconcile dead shims and reap TTL/idle-expired sandboxes.
+    /// Reconcile dead shims, recover stuck transitions, and reap TTL/idle-expired sandboxes.
     Reap {
         #[arg(long)]
         owner: Option<OwnerId>,
@@ -236,6 +278,79 @@ enum ImageCommand {
     Pull { reference: String },
 }
 
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    /// Capture an instant CoW disk snapshot of a sandbox.
+    Create {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        id: Option<SnapshotId>,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// List snapshots (defaults to current owner unless `--all` is passed).
+    Ls {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Remove an immutable snapshot (fails if child snapshots depend on it).
+    Rm {
+        snapshot_id: SnapshotId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FsCommand {
+    /// Read a file inside a sandbox's workspace fork.
+    Read {
+        sandbox_id: SandboxId,
+
+        path: String,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Write data into a file inside a sandbox's workspace fork.
+    Write {
+        sandbox_id: SandboxId,
+
+        path: String,
+
+        /// Inline UTF-8 content to write.
+        #[arg(long, conflicts_with = "from")]
+        data: Option<String>,
+
+        /// Host file to read bytes from.
+        #[arg(long, conflicts_with = "data")]
+        from: Option<PathBuf>,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// List entries in a directory inside a sandbox's workspace fork.
+    Ls {
+        sandbox_id: SandboxId,
+
+        #[arg(default_value = ".")]
+        path: String,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+}
+
 #[derive(Debug, Serialize)]
 struct InfoOutput {
     version: &'static str,
@@ -259,6 +374,27 @@ struct RunOutput {
 struct DestroyOutput {
     sandbox_id: SandboxId,
     destroyed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotDeletedOutput {
+    snapshot_id: SnapshotId,
+    deleted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct FsReadOutput {
+    sandbox_id: SandboxId,
+    path: String,
+    content: String,
+    bytes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct FsWriteOutput {
+    sandbox_id: SandboxId,
+    path: String,
+    bytes_written: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -346,6 +482,210 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Snapshot { action } => match action {
+            SnapshotCommand::Create {
+                sandbox_id,
+                id,
+                owner,
+            } => {
+                let owner = resolve_owner(owner)?;
+                let snapshot_id = match id {
+                    Some(id) => id,
+                    None => generate_snapshot_id()?,
+                };
+                let snap = engine
+                    .snapshot(&sandbox_id, snapshot_id, Some(&owner))
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&snap)?);
+                } else {
+                    println!(
+                        "{} (parent={}, bytes={})",
+                        snap.id,
+                        snap.parent.as_ref().map_or("none", SnapshotId::as_str),
+                        snap.disk.size_bytes
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SnapshotCommand::Ls { owner, all } => {
+                let filter = if all {
+                    None
+                } else {
+                    Some(resolve_owner(owner)?)
+                };
+                let snaps = engine.list_snapshots(filter.as_ref()).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&snaps)?);
+                } else if snaps.is_empty() {
+                    println!("no snapshots");
+                } else {
+                    for s in snaps {
+                        println!(
+                            "{}\t{}\tparent={}\t{}B",
+                            s.id,
+                            s.owner_id,
+                            s.parent.as_ref().map_or("-", SnapshotId::as_str),
+                            s.disk.size_bytes
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SnapshotCommand::Rm { snapshot_id, owner } => {
+                let owner = resolve_owner(owner)?;
+                engine.delete_snapshot(&snapshot_id, Some(&owner)).await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&SnapshotDeletedOutput {
+                            snapshot_id,
+                            deleted: true,
+                        })?
+                    );
+                } else {
+                    println!("deleted snapshot {snapshot_id}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Fork {
+            snapshot_id,
+            id,
+            owner,
+            cpu,
+            mem,
+            ttl_ms,
+            idle_timeout_ms,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let sandbox_id = match id {
+                Some(id) => id,
+                None => generate_sandbox_id()?,
+            };
+            let mut config = SandboxConfig::new(
+                sandbox_id,
+                WorkspaceId::new("default")?,
+                owner.clone(),
+                SandboxSource::Snapshot {
+                    snapshot_id: snapshot_id.clone(),
+                },
+            );
+            config.limits = ResourceLimits {
+                vcpus: cpu,
+                memory_mib: mem,
+                ..ResourceLimits::default()
+            };
+            if let Some(ttl) = ttl_ms {
+                config.ttl_ms = ttl;
+            }
+            if let Some(idle) = idle_timeout_ms {
+                config.idle_timeout_ms = idle;
+            }
+            let record = engine.fork(&snapshot_id, Some(&owner), config).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!(
+                    "{} (forked from {}, state={})",
+                    record.id, snapshot_id, record.state
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Fs { action } => match action {
+            FsCommand::Read {
+                sandbox_id,
+                path,
+                owner,
+            } => {
+                let owner = resolve_owner(owner)?;
+                let data = engine.fs_read(&sandbox_id, Some(&owner), &path).await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&FsReadOutput {
+                            sandbox_id,
+                            path,
+                            bytes: data.len(),
+                            content: String::from_utf8_lossy(&data).into_owned(),
+                        })?
+                    );
+                } else {
+                    std::io::stdout().lock().write_all(&data)?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            FsCommand::Write {
+                sandbox_id,
+                path,
+                data,
+                from,
+                owner,
+            } => {
+                let owner = resolve_owner(owner)?;
+                let bytes = match (data, from) {
+                    (Some(text), None) => text.into_bytes(),
+                    (None, Some(file_path)) => {
+                        use tokio::io::AsyncReadExt;
+
+                        let file = tokio::fs::File::open(&file_path).await?;
+                        let mut buf = Vec::new();
+                        file.take((MAX_FS_PAYLOAD_BYTES + 1) as u64)
+                            .read_to_end(&mut buf)
+                            .await?;
+                        if buf.len() > MAX_FS_PAYLOAD_BYTES {
+                            return Err(format!(
+                                "source file '{}' exceeds maximum fs write size ({MAX_FS_PAYLOAD_BYTES} bytes)",
+                                file_path.display()
+                            )
+                            .into());
+                        }
+                        buf
+                    }
+                    _ => return Err("provide either --data <text> or --from <file>".into()),
+                };
+                let bytes_written = engine
+                    .fs_write(&sandbox_id, Some(&owner), &path, &bytes)
+                    .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&FsWriteOutput {
+                            sandbox_id,
+                            path,
+                            bytes_written,
+                        })?
+                    );
+                } else {
+                    println!("wrote {bytes_written} bytes to {path}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            FsCommand::Ls {
+                sandbox_id,
+                path,
+                owner,
+            } => {
+                let owner = resolve_owner(owner)?;
+                let entries = engine.fs_list(&sandbox_id, Some(&owner), &path).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&entries)?);
+                } else if entries.is_empty() {
+                    println!("(empty)");
+                } else {
+                    for e in entries {
+                        let kind = match e.kind {
+                            FsEntryKind::File => "file",
+                            FsEntryKind::Directory => "dir",
+                            FsEntryKind::Symlink => "symlink",
+                        };
+                        println!("{kind}\t{}\t{}", e.size_bytes, e.name);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Create {
             image,
             id,
@@ -397,10 +737,34 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             cwd,
             env_vars,
             timeout_ms,
+            ndjson,
             cmd,
         } => {
             let owner = resolve_owner(owner)?;
             let exec_req = build_exec_request(cmd, cwd, env_vars, timeout_ms);
+            if ndjson {
+                let res = engine
+                    .exec_stream(
+                        &sandbox_id,
+                        Some(&owner),
+                        exec_req,
+                        Arc::new(|chunk| {
+                            let event = ExecEvent::Chunk {
+                                stream: chunk.stream,
+                                data: String::from_utf8_lossy(&chunk.data).into_owned(),
+                            };
+                            if let Ok(line) = serde_json::to_string(&event) {
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "{line}");
+                                let _ = out.flush();
+                            }
+                        }),
+                    )
+                    .await?;
+                let done = ExecEvent::Done(res.clone());
+                println!("{}", serde_json::to_string(&done)?);
+                return Ok(exit_code_from_i32(res.exit_code));
+            }
             let outcome = engine.exec(&sandbox_id, Some(&owner), exec_req).await?;
             render_run_outcome(
                 cli.json,
@@ -624,7 +988,6 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/fleet-data-{suffix}"))
 }
 
-/// Picks a short, user-scoped runtime directory that fits well under macOS's 104-byte `sun_path` cap.
 fn default_run_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let candidate = PathBuf::from(xdg).join("fleet");
@@ -685,6 +1048,11 @@ fn resolve_shim_binary(explicit: Option<PathBuf>) -> Result<PathBuf, CoreError> 
 fn generate_sandbox_id() -> Result<SandboxId, CoreError> {
     let raw = uuid::Uuid::new_v4().simple().to_string();
     Ok(SandboxId::new(format!("sbx-{}", &raw[..12]))?)
+}
+
+fn generate_snapshot_id() -> Result<SnapshotId, CoreError> {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    Ok(SnapshotId::new(format!("snap-{}", &raw[..12]))?)
 }
 
 fn build_exec_request(

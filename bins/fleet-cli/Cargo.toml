@@ -19,7 +19,7 @@ fleet-engine.workspace = true
 fleet-proto.workspace = true
 fleet-storage.workspace = true
 fleet-vmm.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "signal"] }
 tracing-subscriber.workspace = true
 uuid.workspace = true
 

@@ -1,10 +1,17 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use fleet_proto::{ExecRequest, SandboxId, SnapshotId};
+use fleet_proto::{
+    ExecOutputChunk, ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId,
+};
 
 use crate::{
-    CoreError, DiskSnapshotRef, EgressPolicy, ExecOutcome, ImageSummary, SandboxConfig,
-    SecretBinding, VmCapabilities, VmHandle, WorkspaceDiff,
+    CoreError, EgressPolicy, ExecOutcome, ImageSummary, SandboxConfig, SecretBinding, Snapshot,
+    SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
 };
+
+/// Callback sink invoked synchronously as each output chunk arrives during `exec_stream`.
+pub type ExecChunkSink = Arc<dyn Fn(ExecOutputChunk) + Send + Sync>;
 
 /// Monotonic/wall clock port so domain orchestration stays deterministically testable.
 pub trait Clock: Send + Sync {
@@ -22,6 +29,13 @@ pub trait VmDriver: Send + Sync {
 
     async fn exec(&self, handle: &VmHandle, req: &ExecRequest) -> Result<ExecOutcome, CoreError>;
 
+    async fn exec_stream(
+        &self,
+        handle: &VmHandle,
+        req: &ExecRequest,
+        on_chunk: ExecChunkSink,
+    ) -> Result<ExecResult, CoreError>;
+
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError>;
 
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError>;
@@ -29,7 +43,7 @@ pub trait VmDriver: Send + Sync {
     async fn is_alive(&self, handle: &VmHandle) -> Result<bool, CoreError>;
 }
 
-/// Pluggable storage, OCI image cache, and copy-on-write snapshot/workspace port.
+/// Pluggable storage, OCI image cache, workspace file sync, and copy-on-write snapshot port.
 #[async_trait]
 pub trait StorageDriver: Send + Sync {
     async fn pull_image(&self, reference: &str) -> Result<ImageSummary, CoreError>;
@@ -55,9 +69,44 @@ pub trait StorageDriver: Send + Sync {
         &self,
         sandbox_id: &SandboxId,
         snapshot_id: &SnapshotId,
-    ) -> Result<DiskSnapshotRef, CoreError>;
+    ) -> Result<SnapshotDiskOutcome, CoreError>;
+
+    async fn snapshot_workspace_path(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> Result<Option<String>, CoreError>;
+
+    async fn delete_snapshot(&self, snapshot_id: &SnapshotId) -> Result<(), CoreError>;
+
+    async fn fs_read(&self, sandbox_id: &SandboxId, rel_path: &str) -> Result<Vec<u8>, CoreError>;
+
+    async fn fs_write(
+        &self,
+        sandbox_id: &SandboxId,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<usize, CoreError>;
+
+    async fn fs_list(
+        &self,
+        sandbox_id: &SandboxId,
+        rel_path: &str,
+    ) -> Result<Vec<FsEntry>, CoreError>;
 
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError>;
+}
+
+/// Persistence port for immutable snapshot metadata and parent-child lineage.
+#[async_trait]
+pub trait SnapshotStore: Send + Sync {
+    async fn insert_snapshot(&self, snapshot: Snapshot) -> Result<(), CoreError>;
+
+    async fn get_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError>;
+
+    async fn list_snapshots(&self, owner: Option<&OwnerId>) -> Result<Vec<Snapshot>, CoreError>;
+
+    /// Removes a snapshot atomically; returns `CoreError::SnapshotHasChildren` if any child references it.
+    async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError>;
 }
 
 /// Pluggable host-mediated network & egress proxy port (implemented in Phase 4).

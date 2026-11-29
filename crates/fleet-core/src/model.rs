@@ -143,6 +143,8 @@ pub struct SandboxRecord {
     pub workspace_mount: WorkspaceMountMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_fork_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot: Option<SnapshotId>,
     pub created_at_ms: u64,
     pub last_active_at_ms: u64,
     pub ttl_ms: u64,
@@ -171,6 +173,12 @@ pub struct ExecOutcome {
 pub struct DiskSnapshotRef {
     pub digest: String,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDiskOutcome {
+    pub rootfs: DiskSnapshotRef,
+    pub workspace: Option<DiskSnapshotRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

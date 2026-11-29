@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
 use fleet_core::{
-    Clock, CoreError, ExecOutcome, ImageSummary, SandboxConfig, SandboxRecord, SandboxState,
-    StorageDriver, VmCapabilities, VmDriver, WorkspaceDiff, WorkspaceMountMode,
+    BackendAbiVersion, Clock, CoreError, ExecChunkSink, ExecOutcome, ImageSummary, SandboxConfig,
+    SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotStore, StorageDriver,
+    VmCapabilities, VmDriver, WorkspaceDiff, WorkspaceMountMode,
 };
-use fleet_proto::{ExecRequest, OwnerId, SandboxId};
+use fleet_proto::{ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::clock::SystemClock;
 use crate::store::{InMemorySandboxStore, SandboxStore, StoredSandbox};
+
+/// Sandboxes stuck in transitional states (`Creating`/`Starting`/`Stopping`/`Snapshotting`)
+/// longer than this elapsed duration *in that state* are recovered to `Failed` by `reconcile`.
+const STALE_TRANSITION_MS: u64 = 60_000;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -21,6 +26,7 @@ pub struct ReconcileReport {
 pub struct FleetEngine {
     driver: Arc<dyn VmDriver>,
     store: Arc<dyn SandboxStore>,
+    snapshots: Arc<dyn SnapshotStore>,
     storage: Option<Arc<dyn StorageDriver>>,
     clock: Arc<dyn Clock>,
 }
@@ -28,21 +34,25 @@ pub struct FleetEngine {
 impl FleetEngine {
     #[must_use]
     pub fn new(driver: Arc<dyn VmDriver>) -> Self {
-        Self::with_dependencies(
+        let store = Arc::new(InMemorySandboxStore::new());
+        Self {
             driver,
-            Arc::new(InMemorySandboxStore::new()),
-            Arc::new(SystemClock),
-        )
+            snapshots: store.clone(),
+            store,
+            storage: None,
+            clock: Arc::new(SystemClock),
+        }
     }
 
     #[must_use]
     pub fn with_dependencies(
         driver: Arc<dyn VmDriver>,
-        store: Arc<dyn SandboxStore>,
+        store: Arc<InMemorySandboxStore>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             driver,
+            snapshots: store.clone(),
             store,
             storage: None,
             clock,
@@ -50,14 +60,18 @@ impl FleetEngine {
     }
 
     #[must_use]
-    pub fn with_storage(
+    pub fn with_storage<S>(
         driver: Arc<dyn VmDriver>,
-        store: Arc<dyn SandboxStore>,
+        store: Arc<S>,
         storage: Arc<dyn StorageDriver>,
         clock: Arc<dyn Clock>,
-    ) -> Self {
+    ) -> Self
+    where
+        S: SandboxStore + SnapshotStore + 'static,
+    {
         Self {
             driver,
+            snapshots: store.clone(),
             store,
             storage: Some(storage),
             clock,
@@ -82,6 +96,10 @@ impl FleetEngine {
     pub async fn create(&self, config: SandboxConfig) -> Result<SandboxRecord, CoreError> {
         config.validate()?;
         let now = self.clock.now_ms();
+        let parent_snapshot = match &config.source {
+            SandboxSource::Snapshot { snapshot_id } => Some(snapshot_id.clone()),
+            SandboxSource::Image { .. } => None,
+        };
 
         let creating = SandboxRecord {
             id: config.id.clone(),
@@ -96,6 +114,7 @@ impl FleetEngine {
             workspace_path: config.workspace_path.clone(),
             workspace_mount: config.workspace_mount,
             workspace_fork_path: None,
+            parent_snapshot,
             created_at_ms: now,
             last_active_at_ms: now,
             ttl_ms: config.ttl_ms,
@@ -105,6 +124,7 @@ impl FleetEngine {
         let mut entry = StoredSandbox {
             record: creating,
             default_exec_timeout_ms: config.limits.default_exec_timeout_ms,
+            state_updated_at_ms: now,
             handle: None,
         };
         self.store.insert(entry.clone()).await?;
@@ -127,6 +147,7 @@ impl FleetEngine {
         }
 
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
+        entry.state_updated_at_ms = self.clock.now_ms();
         if let Err(err) = self.store.update(entry.clone()).await {
             if let Some(storage) = &self.storage {
                 let _ = storage.cleanup_sandbox(&config.id).await;
@@ -136,6 +157,7 @@ impl FleetEngine {
 
         match self.driver.start(&config).await {
             Ok(handle) => {
+                let started_now = self.clock.now_ms();
                 entry.record.state = entry.record.state.transition_to(SandboxState::Running)?;
                 entry.record.driver.clone_from(&handle.driver);
                 entry.record.shim_pid = handle.pid;
@@ -143,7 +165,8 @@ impl FleetEngine {
                     .record
                     .control_socket
                     .clone_from(&handle.control_socket);
-                entry.record.last_active_at_ms = self.clock.now_ms();
+                entry.record.last_active_at_ms = started_now;
+                entry.state_updated_at_ms = started_now;
                 entry.handle = Some(handle.clone());
                 if let Err(err) = self.store.update(entry.clone()).await {
                     let _ = self.driver.stop(&handle).await;
@@ -169,12 +192,47 @@ impl FleetEngine {
         if let Ok(failed) = entry.record.state.transition_to(SandboxState::Failed) {
             entry.record.state = failed;
         }
+        entry.state_updated_at_ms = self.clock.now_ms();
         entry.record.rootfs_path = None;
         entry.record.workspace_fork_path = None;
         entry.record.shim_pid = None;
         entry.record.control_socket = None;
         entry.handle = None;
         let _ = self.store.update(entry.clone()).await;
+    }
+
+    /// Lightweight checkout probe used by `WarmPool`: verifies the sandbox is `Running`,
+    /// unexpired, and alive (`VmDriver::is_alive`), then refreshes `last_active_at_ms`.
+    pub async fn checkout_warm_sandbox(
+        &self,
+        id: &SandboxId,
+        owner: &OwnerId,
+    ) -> Result<Option<SandboxRecord>, CoreError> {
+        let entry = match self.load_owned(id, Some(owner)).await {
+            Ok(entry) => entry,
+            Err(CoreError::SandboxNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if entry.record.state != SandboxState::Running {
+            return Ok(None);
+        }
+        let now = self.clock.now_ms();
+        if entry.record.is_expired(now) {
+            return Ok(None);
+        }
+        let alive = match &entry.handle {
+            Some(handle) => self.driver.is_alive(handle).await.unwrap_or(false),
+            None => false,
+        };
+        if !alive {
+            return Ok(None);
+        }
+        if !self.store.touch_last_active(id, now).await? {
+            return Ok(None);
+        }
+        let mut updated = entry.record;
+        updated.last_active_at_ms = updated.last_active_at_ms.max(now);
+        Ok(Some(updated))
     }
 
     pub async fn get(
@@ -214,12 +272,261 @@ impl FleetEngine {
         }
 
         let outcome = self.driver.exec(handle, &req).await?;
-        // Conditional touch: never resurrects a sandbox that transitioned to Stopped/Failed concurrently.
         let _ = self
             .store
             .touch_last_active(id, self.clock.now_ms())
             .await?;
         Ok(outcome)
+    }
+
+    pub async fn exec_stream(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        mut req: ExecRequest,
+        on_chunk: ExecChunkSink,
+    ) -> Result<ExecResult, CoreError> {
+        let entry = self.load_owned(id, owner).await?;
+        if entry.record.state != SandboxState::Running {
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: id.clone(),
+                state: entry.record.state,
+                expected: "running",
+            });
+        }
+        let handle = entry.handle.as_ref().ok_or_else(|| {
+            CoreError::Driver(format!("running sandbox '{id}' is missing a VM handle"))
+        })?;
+
+        if req.timeout_ms.is_none() {
+            req.timeout_ms = Some(entry.default_exec_timeout_ms);
+        }
+
+        let result = self.driver.exec_stream(handle, &req, on_chunk).await?;
+        let _ = self
+            .store
+            .touch_last_active(id, self.clock.now_ms())
+            .await?;
+        Ok(result)
+    }
+
+    /// Captures an instant CoW disk snapshot of a `Running` (flushing guest buffers via `sync_fs`)
+    /// or `Stopped` sandbox, recording parent-child lineage in `SnapshotStore`.
+    pub async fn snapshot(
+        &self,
+        sandbox_id: &SandboxId,
+        snapshot_id: SnapshotId,
+        owner: Option<&OwnerId>,
+    ) -> Result<Snapshot, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(sandbox_id, owner).await?;
+
+        if self.snapshots.get_snapshot(&snapshot_id).await?.is_some() {
+            return Err(CoreError::SnapshotAlreadyExists(snapshot_id));
+        }
+
+        let was_running = match entry.record.state {
+            SandboxState::Running => {
+                let claimed = self
+                    .store
+                    .transition_if_state(
+                        sandbox_id,
+                        SandboxState::Running,
+                        SandboxState::Snapshotting,
+                        self.clock.now_ms(),
+                        false,
+                    )
+                    .await?;
+                if claimed.is_none() {
+                    return Err(CoreError::UnexpectedState {
+                        sandbox_id: sandbox_id.clone(),
+                        state: entry.record.state,
+                        expected: "running (unchanged for snapshotting)",
+                    });
+                }
+                true
+            }
+            SandboxState::Stopped => false,
+            other => {
+                return Err(CoreError::UnexpectedState {
+                    sandbox_id: sandbox_id.clone(),
+                    state: other,
+                    expected: "running or stopped",
+                });
+            }
+        };
+
+        let result = async {
+            if was_running {
+                if let Some(handle) = &entry.handle {
+                    self.driver.sync_fs(handle).await?;
+                }
+            }
+            let disk_outcome = storage.snapshot_disk(sandbox_id, &snapshot_id).await?;
+            let snapshot = Snapshot {
+                id: snapshot_id.clone(),
+                workspace_id: entry.record.workspace_id.clone(),
+                owner_id: entry.record.owner_id.clone(),
+                parent: entry.record.parent_snapshot.clone(),
+                disk: disk_outcome.rootfs,
+                workspace_disk: disk_outcome.workspace,
+                memory: None,
+                backend_abi: BackendAbiVersion {
+                    driver: entry.record.driver.clone(),
+                    abi: format!("proto-v{}", fleet_proto::PROTOCOL_VERSION),
+                },
+                created_at_ms: self.clock.now_ms(),
+            };
+            if let Err(err) = self.snapshots.insert_snapshot(snapshot.clone()).await {
+                let _ = storage.delete_snapshot(&snapshot_id).await;
+                return Err(err);
+            }
+            Ok(snapshot)
+        }
+        .await;
+
+        if was_running {
+            let _ = self
+                .store
+                .transition_if_state(
+                    sandbox_id,
+                    SandboxState::Snapshotting,
+                    SandboxState::Running,
+                    self.clock.now_ms(),
+                    false,
+                )
+                .await;
+        }
+
+        if let Ok(ref snap) = result {
+            info!(sandbox_id = %sandbox_id, snapshot_id = %snap.id, "snapshot created");
+        }
+        result
+    }
+
+    /// Forks a new sandbox from an existing immutable snapshot via CoW cloning.
+    pub async fn fork(
+        &self,
+        snapshot_id: &SnapshotId,
+        owner: Option<&OwnerId>,
+        mut config: SandboxConfig,
+    ) -> Result<SandboxRecord, CoreError> {
+        let snap = self
+            .snapshots
+            .get_snapshot(snapshot_id)
+            .await?
+            .ok_or_else(|| CoreError::SnapshotNotFound(snapshot_id.clone()))?;
+        if let Some(expected) = owner {
+            if &snap.owner_id != expected {
+                return Err(CoreError::SnapshotOwnerMismatch {
+                    snapshot_id: snapshot_id.clone(),
+                    expected: expected.clone(),
+                    actual: snap.owner_id,
+                });
+            }
+            if expected != &config.owner_id {
+                return Err(CoreError::InvalidConfig(
+                    "fork config.owner_id must match caller owner",
+                ));
+            }
+        }
+        config.source = SandboxSource::Snapshot {
+            snapshot_id: snapshot_id.clone(),
+        };
+        config.workspace_id = snap.workspace_id;
+        config.workspace_mount = WorkspaceMountMode::CowFork;
+        // Anchor forked workspace diffs/exports against the immutable parent snapshot workspace.
+        if config.workspace_path.is_none() {
+            if let Some(storage) = &self.storage {
+                config.workspace_path = storage.snapshot_workspace_path(snapshot_id).await?;
+            }
+        }
+        self.create(config).await
+    }
+
+    pub async fn get_snapshot(
+        &self,
+        id: &SnapshotId,
+        owner: Option<&OwnerId>,
+    ) -> Result<Snapshot, CoreError> {
+        let snap = self
+            .snapshots
+            .get_snapshot(id)
+            .await?
+            .ok_or_else(|| CoreError::SnapshotNotFound(id.clone()))?;
+        if let Some(expected) = owner {
+            if &snap.owner_id != expected {
+                return Err(CoreError::SnapshotOwnerMismatch {
+                    snapshot_id: id.clone(),
+                    expected: expected.clone(),
+                    actual: snap.owner_id,
+                });
+            }
+        }
+        Ok(snap)
+    }
+
+    pub async fn list_snapshots(
+        &self,
+        owner: Option<&OwnerId>,
+    ) -> Result<Vec<Snapshot>, CoreError> {
+        self.snapshots.list_snapshots(owner).await
+    }
+
+    pub async fn delete_snapshot(
+        &self,
+        id: &SnapshotId,
+        owner: Option<&OwnerId>,
+    ) -> Result<(), CoreError> {
+        let _ = self.get_snapshot(id, owner).await?;
+        // Remove DB row first (atomically enforces SnapshotInUse + SnapshotHasChildren)
+        // so a rejected deletion never removes on-disk snapshot files.
+        let removed = self.snapshots.remove_snapshot(id).await?;
+        if removed.is_none() {
+            return Err(CoreError::SnapshotNotFound(id.clone()));
+        }
+        if let Some(storage) = &self.storage {
+            storage.delete_snapshot(id).await?;
+        }
+        info!(snapshot_id = %id, "snapshot deleted");
+        Ok(())
+    }
+
+    pub async fn fs_read(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(id, owner).await?;
+        validate_workspace_fs_access(&entry.record)?;
+        storage.fs_read(id, rel_path).await
+    }
+
+    pub async fn fs_write(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<usize, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(id, owner).await?;
+        validate_workspace_fs_access(&entry.record)?;
+        storage.fs_write(id, rel_path, data).await
+    }
+
+    pub async fn fs_list(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        rel_path: &str,
+    ) -> Result<Vec<FsEntry>, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(id, owner).await?;
+        validate_workspace_fs_access(&entry.record)?;
+        storage.fs_list(id, rel_path).await
     }
 
     pub async fn diff(
@@ -272,7 +579,13 @@ impl FleetEngine {
 
         let Some(stopping) = self
             .store
-            .transition_if_state(id, entry.record.state, SandboxState::Stopping, false)
+            .transition_if_state(
+                id,
+                entry.record.state,
+                SandboxState::Stopping,
+                self.clock.now_ms(),
+                false,
+            )
             .await?
         else {
             let latest = self.load_owned(id, owner).await?;
@@ -290,7 +603,13 @@ impl FleetEngine {
             if let Err(err) = self.driver.stop(handle).await {
                 let _ = self
                     .store
-                    .transition_if_state(id, SandboxState::Stopping, SandboxState::Failed, true)
+                    .transition_if_state(
+                        id,
+                        SandboxState::Stopping,
+                        SandboxState::Failed,
+                        self.clock.now_ms(),
+                        true,
+                    )
                     .await;
                 return Err(err);
             }
@@ -298,7 +617,13 @@ impl FleetEngine {
 
         let stopped = self
             .store
-            .transition_if_state(id, SandboxState::Stopping, SandboxState::Stopped, true)
+            .transition_if_state(
+                id,
+                SandboxState::Stopping,
+                SandboxState::Stopped,
+                self.clock.now_ms(),
+                true,
+            )
             .await?
             .ok_or_else(|| CoreError::SandboxNotFound(id.clone()))?;
         info!(sandbox_id = %stopped.record.id, "sandbox stopped");
@@ -334,10 +659,15 @@ impl FleetEngine {
             }
         }
 
-        // Atomically claim the terminal Destroyed state before cleaning up storage and deleting metadata.
         let claimed = self
             .store
-            .transition_if_state(id, entry.record.state, SandboxState::Destroyed, true)
+            .transition_if_state(
+                id,
+                entry.record.state,
+                SandboxState::Destroyed,
+                self.clock.now_ms(),
+                true,
+            )
             .await?;
         if claimed.is_none() {
             return Err(CoreError::UnexpectedState {
@@ -355,45 +685,93 @@ impl FleetEngine {
         Ok(())
     }
 
-    /// Checks live VMs and TTL/idle deadlines, reconciling crashed or expired sandboxes.
+    /// Checks live VMs, TTL/idle deadlines, and stale transitional states
+    /// (`Creating`/`Starting`/`Stopping`/`Snapshotting`), reconciling crashed/expired sandboxes
+    /// and cleaning up leaked Unix control sockets (ADR 0005).
     pub async fn reconcile(&self, owner: Option<&OwnerId>) -> Result<ReconcileReport, CoreError> {
         let now = self.clock.now_ms();
         let entries = self.store.list(owner).await?;
         let mut report = ReconcileReport::default();
 
         for entry in entries {
-            if entry.record.state != SandboxState::Running {
-                continue;
-            }
-            let alive = match &entry.handle {
-                Some(handle) => self.driver.is_alive(handle).await.unwrap_or(false),
-                None => false,
-            };
+            match entry.record.state {
+                SandboxState::Running => {
+                    let alive = match &entry.handle {
+                        Some(handle) => self.driver.is_alive(handle).await.unwrap_or(false),
+                        None => false,
+                    };
 
-            if !alive {
-                if self
-                    .store
-                    .transition_if_state(
-                        &entry.record.id,
-                        SandboxState::Running,
-                        SandboxState::Failed,
-                        true,
-                    )
-                    .await?
-                    .is_some()
-                {
-                    warn!(sandbox_id = %entry.record.id, "reconciler detected dead sandbox");
-                    report.marked_failed.push(entry.record.id);
-                }
-                continue;
-            }
+                    if !alive {
+                        if self
+                            .store
+                            .transition_if_state(
+                                &entry.record.id,
+                                SandboxState::Running,
+                                SandboxState::Failed,
+                                now,
+                                true,
+                            )
+                            .await?
+                            .is_some()
+                        {
+                            unlink_stale_socket(entry.record.control_socket.as_deref()).await;
+                            warn!(sandbox_id = %entry.record.id, "reconciler detected dead sandbox");
+                            report.marked_failed.push(entry.record.id);
+                        }
+                        continue;
+                    }
 
-            if entry.record.is_expired(now) {
-                warn!(sandbox_id = %entry.record.id, "reconciler reaping expired sandbox");
-                let id = entry.record.id.clone();
-                if self.stop(&id, owner).await.is_ok() {
-                    report.reaped_expired.push(id);
+                    if entry.record.is_expired(now) {
+                        warn!(sandbox_id = %entry.record.id, "reconciler reaping expired sandbox");
+                        let id = entry.record.id.clone();
+                        if self.stop(&id, owner).await.is_ok() {
+                            report.reaped_expired.push(id);
+                        }
+                    }
                 }
+                SandboxState::Creating
+                | SandboxState::Starting
+                | SandboxState::Stopping
+                | SandboxState::Snapshotting => {
+                    let dead_snapshotting = if entry.record.state == SandboxState::Snapshotting {
+                        match &entry.handle {
+                            Some(handle) => !self.driver.is_alive(handle).await.unwrap_or(false),
+                            None => true,
+                        }
+                    } else {
+                        false
+                    };
+                    let stale_deadline = entry
+                        .state_updated_at_ms
+                        .saturating_add(STALE_TRANSITION_MS);
+
+                    if dead_snapshotting || now >= stale_deadline {
+                        if let Some(handle) = &entry.handle {
+                            let _ = self.driver.stop(handle).await;
+                        }
+                        if self
+                            .store
+                            .transition_if_state(
+                                &entry.record.id,
+                                entry.record.state,
+                                SandboxState::Failed,
+                                now,
+                                true,
+                            )
+                            .await?
+                            .is_some()
+                        {
+                            unlink_stale_socket(entry.record.control_socket.as_deref()).await;
+                            warn!(
+                                sandbox_id = %entry.record.id,
+                                stuck_state = %entry.record.state,
+                                "reconciler recovered stuck transitional sandbox"
+                            );
+                            report.marked_failed.push(entry.record.id);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -429,7 +807,13 @@ impl FleetEngine {
     }
 }
 
-fn validate_diffable_workspace(record: &SandboxRecord) -> Result<&str, CoreError> {
+async fn unlink_stale_socket(path: Option<&str>) {
+    if let Some(sock) = path {
+        let _ = tokio::fs::remove_file(sock).await;
+    }
+}
+
+fn validate_workspace_fs_access(record: &SandboxRecord) -> Result<(), CoreError> {
     if !matches!(record.state, SandboxState::Running | SandboxState::Stopped) {
         return Err(CoreError::UnexpectedState {
             sandbox_id: record.id.clone(),
@@ -440,9 +824,14 @@ fn validate_diffable_workspace(record: &SandboxRecord) -> Result<&str, CoreError
     if record.workspace_mount != WorkspaceMountMode::CowFork || record.workspace_fork_path.is_none()
     {
         return Err(CoreError::InvalidConfig(
-            "diff/export requires a sandbox created with a CoW workspace fork",
+            "workspace fs operations require a sandbox with an isolated CoW workspace fork",
         ));
     }
+    Ok(())
+}
+
+fn validate_diffable_workspace(record: &SandboxRecord) -> Result<&str, CoreError> {
+    validate_workspace_fs_access(record)?;
     record
         .workspace_path
         .as_deref()
@@ -454,11 +843,12 @@ fn validate_diffable_workspace(record: &SandboxRecord) -> Result<&str, CoreError
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use async_trait::async_trait;
     use fleet_core::{DiffEntry, DiffKind, SandboxSource, VmHandle};
-    use fleet_proto::WorkspaceId;
+    use fleet_proto::{ExecOutputChunk, WorkspaceId};
     use fleet_storage::LocalStorageDriver;
     use fleet_vmm::MockVmDriver;
     use tokio::sync::Notify;
@@ -505,6 +895,29 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, b"hello fleet\n");
 
+        let collected = Arc::new(Mutex::new(Vec::<ExecOutputChunk>::new()));
+        let collected_clone = Arc::clone(&collected);
+        let res = engine
+            .exec_stream(
+                &record.id,
+                Some(&owner),
+                ExecRequest::new(vec!["echo".into(), "streamed".into()]),
+                Arc::new(move |chunk| {
+                    if let Ok(mut guard) = collected_clone.lock() {
+                        guard.push(chunk);
+                    }
+                }),
+            )
+            .await?;
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            collected
+                .lock()
+                .map(|g| g.iter().flat_map(|c| c.data.clone()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            b"streamed\n"
+        );
+
         engine.sync_fs(&record.id, Some(&owner)).await?;
         assert_eq!(driver.sync_count(&record.id).await, 1);
 
@@ -521,6 +934,126 @@ mod tests {
 
         engine.destroy(&record.id, Some(&owner), false).await?;
         assert!(engine.get(&record.id, Some(&owner)).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snapshot_fork_lineage_diff_in_use_and_owner_scoping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-snap-eng-{}", uuid::Uuid::new_v4())));
+        let base_ws = tmp.0.join("repo");
+        std::fs::create_dir_all(&base_ws)?;
+        std::fs::write(base_ws.join("seed.txt"), b"seed\n")?;
+
+        let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
+        let driver = Arc::new(MockVmDriver::new());
+        let engine =
+            FleetEngine::with_storage(driver.clone(), store, storage, Arc::new(SystemClock));
+
+        let alice = OwnerId::new("alice")?;
+        let bob = OwnerId::new("bob")?;
+        let mut cfg = test_config("sbx_origin", "alice")?;
+        cfg.workspace_path = Some(base_ws.to_string_lossy().into_owned());
+        let origin = engine.create(cfg).await?;
+
+        engine
+            .fs_write(&origin.id, Some(&alice), "notes/plan.md", b"v1")
+            .await?;
+        assert!(matches!(
+            engine
+                .fs_read(&origin.id, Some(&bob), "notes/plan.md")
+                .await,
+            Err(CoreError::OwnerMismatch { .. })
+        ));
+        assert_eq!(
+            engine
+                .fs_read(&origin.id, Some(&alice), "notes/plan.md")
+                .await?,
+            b"v1"
+        );
+
+        let snap1_id = SnapshotId::new("snap_base")?;
+        let snap1 = engine
+            .snapshot(&origin.id, snap1_id.clone(), Some(&alice))
+            .await?;
+        assert_eq!(snap1.parent, None);
+        assert!(snap1.workspace_disk.is_some());
+        assert_eq!(driver.sync_count(&origin.id).await, 1);
+
+        // Duplicate snapshot ID returns SnapshotAlreadyExists.
+        assert!(matches!(
+            engine
+                .snapshot(&origin.id, snap1_id.clone(), Some(&alice))
+                .await,
+            Err(CoreError::SnapshotAlreadyExists(_))
+        ));
+
+        // Owner scoping blocks Bob from forking or deleting Alice's snapshot.
+        assert!(matches!(
+            engine
+                .fork(&snap1_id, Some(&bob), test_config("sbx_bob_fork", "bob")?)
+                .await,
+            Err(CoreError::SnapshotOwnerMismatch { .. })
+        ));
+        assert!(matches!(
+            engine.delete_snapshot(&snap1_id, Some(&bob)).await,
+            Err(CoreError::SnapshotOwnerMismatch { .. })
+        ));
+
+        // Fork two independent sandboxes from snap_base.
+        let fork_a = engine
+            .fork(&snap1_id, Some(&alice), test_config("sbx_fork_a", "alice")?)
+            .await?;
+        let fork_b = engine
+            .fork(&snap1_id, Some(&alice), test_config("sbx_fork_b", "alice")?)
+            .await?;
+        assert_eq!(fork_a.parent_snapshot, Some(snap1_id.clone()));
+
+        // Mutating fork_a is isolated from fork_b AND diffable against snap_base!
+        engine
+            .fs_write(&fork_a.id, Some(&alice), "notes/plan.md", b"branch-a")
+            .await?;
+        assert_eq!(
+            engine
+                .fs_read(&fork_b.id, Some(&alice), "notes/plan.md")
+                .await?,
+            b"v1"
+        );
+        let fork_diff = engine.diff(&fork_a.id, Some(&alice)).await?;
+        assert_eq!(
+            fork_diff.entries,
+            vec![DiffEntry {
+                path: "notes/plan.md".into(),
+                kind: DiffKind::Modified,
+            }]
+        );
+
+        // Snapshotting fork_a records snap_base as its parent.
+        let snap2_id = SnapshotId::new("snap_child")?;
+        let snap2 = engine
+            .snapshot(&fork_a.id, snap2_id.clone(), Some(&alice))
+            .await?;
+        assert_eq!(snap2.parent, Some(snap1_id.clone()));
+
+        // Deleting snap_base fails while active forked sandboxes reference it.
+        assert!(matches!(
+            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
+            Err(CoreError::SnapshotInUse(_))
+        ));
+
+        // Destroy forked sandboxes; deleting snap_base still fails while snap_child exists.
+        engine.destroy(&fork_a.id, Some(&alice), true).await?;
+        engine.destroy(&fork_b.id, Some(&alice), true).await?;
+        assert!(matches!(
+            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
+            Err(CoreError::SnapshotHasChildren(_))
+        ));
+
+        engine.delete_snapshot(&snap2_id, Some(&alice)).await?;
+        engine.delete_snapshot(&snap1_id, Some(&alice)).await?;
+        assert!(engine.list_snapshots(Some(&alice)).await?.is_empty());
         Ok(())
     }
 
@@ -576,7 +1109,6 @@ mod tests {
             b"pub fn added() {}\n"
         );
 
-        // Non-CoW ReadOnly workspace mount must reject diff with InvalidConfig.
         let mut ro_cfg = test_config("sbx_ro", "alice")?;
         ro_cfg.workspace_path = Some(base_ws.to_string_lossy().into_owned());
         ro_cfg.workspace_mount = WorkspaceMountMode::ReadOnly;
@@ -670,6 +1202,19 @@ mod tests {
                 })
             }
 
+            async fn exec_stream(
+                &self,
+                _handle: &VmHandle,
+                _req: &ExecRequest,
+                _on_chunk: ExecChunkSink,
+            ) -> Result<ExecResult, CoreError> {
+                Ok(ExecResult {
+                    exit_code: 0,
+                    duration_ms: 1,
+                    timed_out: false,
+                })
+            }
+
             async fn sync_fs(&self, _handle: &VmHandle) -> Result<(), CoreError> {
                 Ok(())
             }
@@ -737,32 +1282,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciler_detects_crashes_and_reaps_expired() -> Result<(), CoreError> {
+    async fn reconciler_recovers_stuck_snapshotting_without_failing_fresh_transitions()
+    -> Result<(), CoreError> {
         let driver = Arc::new(MockVmDriver::new());
         let clock = Arc::new(FixedClock::new(1_000));
-        let engine = FleetEngine::with_dependencies(
-            driver.clone(),
-            Arc::new(InMemorySandboxStore::new()),
-            clock.clone(),
-        );
+        let store = Arc::new(InMemorySandboxStore::new());
+        let engine = FleetEngine::with_dependencies(driver.clone(), store.clone(), clock.clone());
 
-        let crashed_cfg = test_config("sbx_crash", "alice")?;
+        let crashed = engine.create(test_config("sbx_crash", "alice")?).await?;
         let mut expiring_cfg = test_config("sbx_ttl", "alice")?;
         expiring_cfg.ttl_ms = 5_000;
         expiring_cfg.idle_timeout_ms = 5_000;
-
-        let crashed = engine.create(crashed_cfg).await?;
         let expiring = engine.create(expiring_cfg).await?;
 
+        // Long-idle sandbox that JUST entered Snapshotting must NOT be failed prematurely.
+        let active_snap = engine
+            .create(test_config("sbx_snap_fresh", "alice")?)
+            .await?;
+        clock.advance_ms(STALE_TRANSITION_MS + 10_000);
+        let now = clock.now_ms();
+        store
+            .transition_if_state(
+                &active_snap.id,
+                SandboxState::Running,
+                SandboxState::Snapshotting,
+                now,
+                false,
+            )
+            .await?;
+
+        // Another sandbox stuck in Snapshotting since t=1_000 MUST be recovered.
+        let stuck_snap = engine
+            .create(test_config("sbx_snap_stuck", "alice")?)
+            .await?;
+        store
+            .transition_if_state(
+                &stuck_snap.id,
+                SandboxState::Running,
+                SandboxState::Snapshotting,
+                1_000,
+                false,
+            )
+            .await?;
+
         assert!(driver.simulate_crash(&crashed.id).await);
-        clock.advance_ms(6_000);
 
         let report = engine.reconcile(None).await?;
-        assert_eq!(report.marked_failed, vec![crashed.id.clone()]);
+        assert!(report.marked_failed.contains(&crashed.id));
+        assert!(report.marked_failed.contains(&stuck_snap.id));
+        assert!(!report.marked_failed.contains(&active_snap.id));
         assert_eq!(report.reaped_expired, vec![expiring.id.clone()]);
 
         assert_eq!(
-            engine.get(&crashed.id, None).await?.state,
+            engine.get(&active_snap.id, None).await?.state,
+            SandboxState::Snapshotting
+        );
+        assert_eq!(
+            engine.get(&stuck_snap.id, None).await?.state,
             SandboxState::Failed
         );
         assert_eq!(

@@ -9,7 +9,7 @@ pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_TTL_MS: u64 = 30 * 60 * 1000;
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ResourceLimits {
     pub vcpus: u8,
     pub memory_mib: u32,
@@ -48,7 +48,7 @@ impl ResourceLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum EgressPolicy {
     #[default]
@@ -75,7 +75,7 @@ impl EgressPolicy {
 
 /// Placeholder-based secret binding: the VM receives only `placeholder`, while
 /// the host proxy substitutes the real value solely for `allowed_hosts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SecretBinding {
     pub env_var: String,
     pub placeholder: String,
@@ -112,7 +112,7 @@ impl SecretBinding {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceMountMode {
     /// Default safe mode: per-sandbox copy-on-write branch of the workspace.

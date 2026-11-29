@@ -7,12 +7,12 @@ struct TestSandboxGuard {
     data_dir: PathBuf,
     run_dir: PathBuf,
     tmp_root: PathBuf,
-    sandbox_id: Option<String>,
+    sandboxes: Vec<String>,
 }
 
 impl Drop for TestSandboxGuard {
     fn drop(&mut self) {
-        if let Some(id) = &self.sandbox_id {
+        for id in &self.sandboxes {
             let _ = Command::new(&self.fleet_bin)
                 .arg("--driver")
                 .arg("shim")
@@ -30,7 +30,7 @@ impl Drop for TestSandboxGuard {
 }
 
 #[test]
-fn stateful_cli_persists_across_invocations_and_diffs_workspace()
+fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
 -> Result<(), Box<dyn std::error::Error>> {
     let fleet_bin = PathBuf::from(env!("CARGO_BIN_EXE_fleet"));
     let shim_bin = fleet_bin
@@ -61,10 +61,10 @@ fn stateful_cli_persists_across_invocations_and_diffs_workspace()
         data_dir: data_dir.clone(),
         run_dir: run_dir.clone(),
         tmp_root: tmp_root.clone(),
-        sandbox_id: None,
+        sandboxes: Vec::new(),
     };
 
-    let invoke = |args: &[&str]| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let invoke_raw = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
         let output = Command::new(&fleet_bin)
             .arg("--json")
             .arg("--driver")
@@ -87,7 +87,11 @@ fn stateful_cli_persists_across_invocations_and_diffs_workspace()
             )
             .into());
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    let invoke = |args: &[&str]| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_str(&invoke_raw(args)?)?)
     };
 
     // 1. Create persistent sandbox with CoW workspace fork.
@@ -101,43 +105,128 @@ fn stateful_cli_persists_across_invocations_and_diffs_workspace()
         "--workspace-dir",
         &ws_arg,
     ])?;
-    guard.sandbox_id = Some("sbx-cli-e2e".into());
+    guard.sandboxes.push("sbx-cli-e2e".into());
     assert_eq!(created["state"], "running");
-    let fork_path = PathBuf::from(
-        created["workspace_fork_path"]
-            .as_str()
-            .ok_or("missing workspace_fork_path")?,
-    );
-    assert!(fork_path.join("hello.txt").exists());
 
-    // 2. Separate invocation lists the sandbox under owner=alice (and hides it from owner=bob).
+    // 2. Owner-scoped listing + workspace fs write/read/ls.
     let alice_list = invoke(&["ls", "--owner", "alice"])?;
     assert_eq!(alice_list.as_array().map(Vec::len), Some(1));
     let bob_list = invoke(&["ls", "--owner", "bob"])?;
     assert_eq!(bob_list.as_array().map(Vec::len), Some(0));
 
-    // 3. Separate invocation executes a command over the persisted shim socket.
-    let exec = invoke(&[
+    let written = invoke(&[
+        "fs",
+        "write",
+        "sbx-cli-e2e",
+        "added.txt",
+        "--data",
+        "from-agent\n",
+        "--owner",
+        "alice",
+    ])?;
+    assert_eq!(written["bytes_written"], 11);
+
+    let read = invoke(&["fs", "read", "sbx-cli-e2e", "added.txt", "--owner", "alice"])?;
+    assert_eq!(read["content"], "from-agent\n");
+
+    // 3. Streaming NDJSON exec across separate invocation.
+    let ndjson_raw = invoke_raw(&[
         "exec",
         "sbx-cli-e2e",
         "--owner",
         "alice",
+        "--ndjson",
         "--",
         "echo",
-        "persisted",
+        "streamed",
     ])?;
-    assert_eq!(exec["exit_code"], 0);
-    assert_eq!(exec["stdout"], "persisted\n");
+    let events: Vec<serde_json::Value> = ndjson_raw
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "chunk");
+    assert_eq!(events[0]["data"], "streamed\n");
+    assert_eq!(events[1]["event"], "done");
+    assert_eq!(events[1]["exit_code"], 0);
 
-    // 4. Mutate fork, diff, and export cleanly without modifying base workspace.
-    std::fs::write(fork_path.join("added.txt"), b"from-agent\n")?;
+    // 4. Snapshot and fork an isolated branch.
+    let snap = invoke(&[
+        "snapshot",
+        "create",
+        "sbx-cli-e2e",
+        "--id",
+        "snap-e2e-1",
+        "--owner",
+        "alice",
+    ])?;
+    assert_eq!(snap["id"], "snap-e2e-1");
+
+    let forked = invoke(&[
+        "fork",
+        "snap-e2e-1",
+        "--id",
+        "sbx-cli-fork",
+        "--owner",
+        "alice",
+    ])?;
+    guard.sandboxes.push("sbx-cli-fork".into());
+    assert_eq!(forked["parent_snapshot"], "snap-e2e-1");
+
+    // Fork inherits workspace state from snapshot, and mutations remain isolated.
+    let fork_read = invoke(&[
+        "fs",
+        "read",
+        "sbx-cli-fork",
+        "added.txt",
+        "--owner",
+        "alice",
+    ])?;
+    assert_eq!(fork_read["content"], "from-agent\n");
+    let _ = invoke(&[
+        "fs",
+        "write",
+        "sbx-cli-fork",
+        "added.txt",
+        "--data",
+        "fork-only\n",
+        "--owner",
+        "alice",
+    ])?;
+    let orig_read = invoke(&["fs", "read", "sbx-cli-e2e", "added.txt", "--owner", "alice"])?;
+    assert_eq!(orig_read["content"], "from-agent\n");
+
+    // 4b. Forked sandbox can diff and export against its parent snapshot checkpoint.
+    let fork_diff = invoke(&["diff", "sbx-cli-fork", "--owner", "alice"])?;
+    assert_eq!(fork_diff["entries"][0]["path"], "added.txt");
+    assert_eq!(fork_diff["entries"][0]["kind"], "modified");
+
+    let fork_export_dir = tmp_root.join("fork-exported");
+    let fork_export_arg = fork_export_dir.to_string_lossy().into_owned();
+    let _ = invoke(&[
+        "export",
+        "sbx-cli-fork",
+        "--owner",
+        "alice",
+        "--out",
+        &fork_export_arg,
+    ])?;
+    assert_eq!(
+        std::fs::read(fork_export_dir.join("added.txt"))?,
+        b"fork-only\n"
+    );
+
+    // Deleting snap-e2e-1 while sbx-cli-fork still exists must fail cleanly.
+    assert!(invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"]).is_err());
+
+    // 5. Diff and export changes from original sandbox.
     let diff = invoke(&["diff", "sbx-cli-e2e", "--owner", "alice"])?;
     assert_eq!(diff["entries"][0]["path"], "added.txt");
     assert_eq!(diff["entries"][0]["kind"], "added");
     assert!(!base_ws.join("added.txt").exists());
 
     let export_arg = export_dir.to_string_lossy().into_owned();
-    let _exported = invoke(&[
+    let _ = invoke(&[
         "export",
         "sbx-cli-e2e",
         "--owner",
@@ -150,14 +239,16 @@ fn stateful_cli_persists_across_invocations_and_diffs_workspace()
         b"from-agent\n"
     );
 
-    // 5. Stop and destroy across separate invocations.
-    let stopped = invoke(&["stop", "sbx-cli-e2e", "--owner", "alice"])?;
-    assert_eq!(stopped["state"], "stopped");
+    // 6. Clean teardown of sandboxes and snapshot.
+    for id in ["sbx-cli-fork", "sbx-cli-e2e"] {
+        let stopped = invoke(&["stop", id, "--owner", "alice"])?;
+        assert_eq!(stopped["state"], "stopped");
+        let removed = invoke(&["rm", id, "--owner", "alice"])?;
+        assert_eq!(removed["destroyed"], true);
+    }
+    guard.sandboxes.clear();
 
-    let removed = invoke(&["rm", "sbx-cli-e2e", "--owner", "alice"])?;
-    assert_eq!(removed["destroyed"], true);
-    guard.sandbox_id = None;
-    assert!(!fork_path.exists());
-
+    let snap_del = invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"])?;
+    assert_eq!(snap_del["deleted"], true);
     Ok(())
 }

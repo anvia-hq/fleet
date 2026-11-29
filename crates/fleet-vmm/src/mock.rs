@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
-use fleet_core::{CoreError, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle};
-use fleet_proto::{ExecRequest, SandboxId};
+use fleet_core::{
+    CoreError, ExecChunkSink, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+};
+use fleet_proto::{ExecOutputChunk, ExecRequest, ExecResult, OutputStream, SandboxId};
 use tokio::sync::RwLock;
 
 pub type MockExecHandler =
@@ -169,6 +171,32 @@ impl VmDriver for MockVmDriver {
             instance.config.clone()
         };
         (self.exec_handler)(&config, req)
+    }
+
+    async fn exec_stream(
+        &self,
+        handle: &VmHandle,
+        req: &ExecRequest,
+        on_chunk: ExecChunkSink,
+    ) -> Result<ExecResult, CoreError> {
+        let outcome = self.exec(handle, req).await?;
+        if !outcome.stdout.is_empty() {
+            on_chunk(ExecOutputChunk {
+                stream: OutputStream::Stdout,
+                data: outcome.stdout,
+            });
+        }
+        if !outcome.stderr.is_empty() {
+            on_chunk(ExecOutputChunk {
+                stream: OutputStream::Stderr,
+                data: outcome.stderr,
+            });
+        }
+        Ok(ExecResult {
+            exit_code: outcome.exit_code,
+            duration_ms: outcome.duration_ms,
+            timed_out: outcome.timed_out,
+        })
     }
 
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError> {

@@ -6,16 +6,16 @@ Fast, hardware-isolated microVM sandbox runtime built in Rust for local and clou
 
 ```text
 crates/
-├── fleet-proto/    # Versioned vsock/shim RPC protocol + validated IDs
+├── fleet-proto/    # Versioned vsock/shim RPC protocol + validated IDs + NDJSON exec events
 ├── fleet-core/     # Pure domain models, lifecycle state machine, policies, driver traits (no I/O)
-├── fleet-storage/  # OCI Registry v2 puller, content-addressed store, APFS/Linux CoW forks & diff/export
-├── fleet-vmm/      # Pluggable VmDriver impls (mock, shim client, optional `libkrun` FFI)
-├── fleet-agent/    # Guest PID 1 agent serving fleet-proto RPC
-└── fleet-engine/   # Orchestration engine, SQLite WAL state store, and crash/TTL reconciler
+├── fleet-storage/  # OCI Registry v2 puller, content-addressed store, APFS/Linux CoW forks & snapshots
+├── fleet-vmm/      # Pluggable VmDriver impls (mock, streaming shim client, optional `libkrun` FFI)
+├── fleet-agent/    # Guest PID 1 agent serving fleet-proto RPC (exec, fs, sync, shutdown)
+└── fleet-engine/   # Orchestration engine, SQLite WAL sandbox/snapshot store, WarmPool & reconciler
 
 bins/
 ├── fleet-shim/     # Per-VM isolated supervisor process
-└── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json` ready)
+└── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json` & `--ndjson` ready)
 ```
 
 See [AGENTS.md](./AGENTS.md), [docs/products/](./docs/products/README.md), [docs/decision/](./docs/decision/README.md), and [docs/rules/](./docs/rules/README.md) for the full architecture and phased roadmap.
@@ -29,25 +29,22 @@ nix develop
 # Build workspace binaries (fleet, fleet-shim, fleet-agent)
 cargo build --workspace
 
-# Inspect active driver capabilities and data directory
+# Inspect active driver capabilities and data directory (read-only)
 cargo run -p fleet-cli -- info --json
 
 # Pull an OCI image into the local content-addressed cache
 cargo run -p fleet-cli -- image pull alpine:3.20 --json
 
-# Stateful multi-command workflow (persisted in SQLite WAL)
+# Stateful workflow with CoW workspace fork, snapshots, forking, fs sync, and NDJSON streaming
 cargo run -p fleet-cli -- create --id demo --workspace-dir . --json
-cargo run -p fleet-cli -- ls --json
-cargo run -p fleet-cli -- exec demo -- echo hello fleet
+cargo run -p fleet-cli -- fs write demo notes.txt --data "hello" --json
+cargo run -p fleet-cli -- exec demo --ndjson -- echo hello fleet
+cargo run -p fleet-cli -- snapshot create demo --id snap1 --json
+cargo run -p fleet-cli -- fork snap1 --id demo-fork --json
 cargo run -p fleet-cli -- diff demo --json
-cargo run -p fleet-cli -- stop demo --json
-cargo run -p fleet-cli -- rm demo --json
-
-# Reconcile dead shims and reap expired sandboxes
-cargo run -p fleet-cli -- reap --json
-
-# Single-shot ephemeral run (create -> exec -> destroy)
-cargo run -p fleet-cli -- --driver mock run --json -- echo hello fleet
+cargo run -p fleet-cli -- stop demo --json && cargo run -p fleet-cli -- rm demo --json
+cargo run -p fleet-cli -- stop demo-fork --json && cargo run -p fleet-cli -- rm demo-fork --json
+cargo run -p fleet-cli -- snapshot rm snap1 --json
 ```
 
 ## Verification

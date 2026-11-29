@@ -23,6 +23,22 @@ pub enum CoreError {
     #[error("snapshot '{0}' not found")]
     SnapshotNotFound(SnapshotId),
 
+    #[error("snapshot '{0}' already exists")]
+    SnapshotAlreadyExists(SnapshotId),
+
+    #[error("snapshot '{0}' cannot be deleted because child snapshots depend on it")]
+    SnapshotHasChildren(SnapshotId),
+
+    #[error("snapshot '{0}' cannot be deleted while sandboxes reference it")]
+    SnapshotInUse(SnapshotId),
+
+    #[error("snapshot '{snapshot_id}' is owned by '{actual}', not '{expected}'")]
+    SnapshotOwnerMismatch {
+        snapshot_id: SnapshotId,
+        expected: OwnerId,
+        actual: OwnerId,
+    },
+
     #[error("sandbox '{sandbox_id}' is owned by '{actual}', not '{expected}'")]
     OwnerMismatch {
         sandbox_id: SandboxId,

@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 fleet-core.workspace = true
 fleet-proto.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]

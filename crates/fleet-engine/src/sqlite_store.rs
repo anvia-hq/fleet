@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, SandboxRecord, SandboxSource, SandboxState, VmHandle, WorkspaceMountMode,
+    BackendAbiVersion, CoreError, DiskSnapshotRef, MemorySnapshotRef, SandboxRecord, SandboxSource,
+    SandboxState, Snapshot, SnapshotStore, VmHandle, WorkspaceMountMode,
 };
-use fleet_proto::{OwnerId, SandboxId, WorkspaceId};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use fleet_proto::{OwnerId, SandboxId, SnapshotId, WorkspaceId};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 
 use crate::store::{SandboxStore, StoredSandbox};
 
+/// Frozen v1 schema as originally shipped in Phase 2 (never mutated in place).
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -67,7 +69,19 @@ CREATE TABLE IF NOT EXISTS image_refs (
 );
 "#;
 
-/// SQLite WAL-backed `SandboxStore` supporting concurrent CLI invocations and crash recovery (ADR 0005).
+/// Forward-only v2 migration adding snapshot lineage on sandboxes, transition timestamps,
+/// and snapshot lookup indexes.
+const SCHEMA_V2: &str = r#"
+ALTER TABLE sandboxes ADD COLUMN parent_snapshot TEXT;
+ALTER TABLE sandboxes ADD COLUMN state_updated_at_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE sandboxes SET state_updated_at_ms = last_active_at_ms WHERE state_updated_at_ms = 0;
+CREATE INDEX IF NOT EXISTS idx_sandboxes_parent_snapshot ON sandboxes(parent_snapshot);
+CREATE INDEX IF NOT EXISTS idx_snapshots_owner ON snapshots(owner_id);
+CREATE INDEX IF NOT EXISTS idx_snapshots_parent ON snapshots(parent_id);
+"#;
+
+/// SQLite WAL-backed `SandboxStore` + `SnapshotStore` supporting concurrent CLI invocations
+/// and crash recovery (ADR 0005).
 #[derive(Clone)]
 pub struct SqliteSandboxStore {
     conn: Arc<Mutex<Connection>>,
@@ -171,7 +185,6 @@ fn ensure_safe_db_path(path: &Path) -> Result<(), CoreError> {
 }
 
 fn configure_and_migrate(conn: &mut Connection) -> Result<(), CoreError> {
-    // Set busy_timeout FIRST so concurrent opens wait before switching journal_mode to WAL.
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
@@ -184,27 +197,46 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), CoreError> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| CoreError::Storage(format!("failed starting migration tx: {err}")))?;
 
-    tx.execute_batch(SCHEMA_V1)
-        .map_err(|err| CoreError::Storage(format!("failed applying SQLite schema v1: {err}")))?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version INTEGER PRIMARY KEY,
+             applied_at_ms INTEGER NOT NULL
+         );",
+    )
+    .map_err(|err| CoreError::Storage(format!("failed creating schema_migrations table: {err}")))?;
 
-    let applied: Option<i64> = tx
+    let current_version: i64 = tx
         .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 1",
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
             |row| row.get(0),
         )
-        .optional()
-        .map_err(|err| CoreError::Storage(format!("failed checking schema_migrations: {err}")))?;
+        .map_err(|err| CoreError::Storage(format!("failed querying schema_migrations: {err}")))?;
 
-    if applied.is_none() {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+
+    if current_version < 1 {
+        tx.execute_batch(SCHEMA_V1).map_err(|err| {
+            CoreError::Storage(format!("failed applying SQLite schema v1: {err}"))
+        })?;
         tx.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (1, ?1)",
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, ?1)",
             params![now_ms],
         )
         .map_err(|err| CoreError::Storage(format!("failed recording schema v1: {err}")))?;
+    }
+
+    if current_version < 2 {
+        tx.execute_batch(SCHEMA_V2).map_err(|err| {
+            CoreError::Storage(format!("failed applying SQLite schema v2: {err}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (2, ?1)",
+            params![now_ms],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed recording schema v2: {err}")))?;
     }
 
     tx.commit()
@@ -308,20 +340,26 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
     let workspace_fork_path: Option<String> = row
         .get(11)
         .map_err(|e| CoreError::Storage(format!("column workspace_fork_path: {e}")))?;
-    let default_exec_timeout_i64: i64 = row
+    let parent_snapshot_raw: Option<String> = row
         .get(12)
-        .map_err(|e| CoreError::Storage(format!("column default_exec_timeout_ms: {e}")))?;
-    let created_i64: i64 = row
+        .map_err(|e| CoreError::Storage(format!("column parent_snapshot: {e}")))?;
+    let default_exec_timeout_i64: i64 = row
         .get(13)
+        .map_err(|e| CoreError::Storage(format!("column default_exec_timeout_ms: {e}")))?;
+    let state_updated_i64: i64 = row
+        .get(14)
+        .map_err(|e| CoreError::Storage(format!("column state_updated_at_ms: {e}")))?;
+    let created_i64: i64 = row
+        .get(15)
         .map_err(|e| CoreError::Storage(format!("column created_at_ms: {e}")))?;
     let active_i64: i64 = row
-        .get(14)
+        .get(16)
         .map_err(|e| CoreError::Storage(format!("column last_active_at_ms: {e}")))?;
     let ttl_i64: i64 = row
-        .get(15)
+        .get(17)
         .map_err(|e| CoreError::Storage(format!("column ttl_ms: {e}")))?;
     let idle_i64: i64 = row
-        .get(16)
+        .get(18)
         .map_err(|e| CoreError::Storage(format!("column idle_timeout_ms: {e}")))?;
 
     let id = SandboxId::new(raw_id)?;
@@ -331,6 +369,10 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
         .map_err(|e| CoreError::Storage(format!("corrupt source_json: {e}")))?;
     let state = state_from_str(&state_raw)?;
     let workspace_mount = mount_from_str(&workspace_mount_raw)?;
+    let parent_snapshot = match parent_snapshot_raw {
+        Some(raw) => Some(SnapshotId::new(raw)?),
+        None => None,
+    };
     let shim_pid = match shim_pid_i64 {
         Some(v) => Some(
             u32::try_from(v)
@@ -364,19 +406,104 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
             workspace_path,
             workspace_mount,
             workspace_fork_path,
+            parent_snapshot,
             created_at_ms: i64_to_u64(created_i64, "created_at_ms")?,
             last_active_at_ms: i64_to_u64(active_i64, "last_active_at_ms")?,
             ttl_ms: i64_to_u64(ttl_i64, "ttl_ms")?,
             idle_timeout_ms: i64_to_u64(idle_i64, "idle_timeout_ms")?,
         },
         default_exec_timeout_ms: i64_to_u64(default_exec_timeout_i64, "default_exec_timeout_ms")?,
+        state_updated_at_ms: i64_to_u64(state_updated_i64, "state_updated_at_ms")?,
         handle,
+    })
+}
+
+fn row_to_snapshot(row: &rusqlite::Row<'_>) -> Result<Snapshot, CoreError> {
+    let raw_id: String = row
+        .get(0)
+        .map_err(|e| CoreError::Storage(format!("snapshot id: {e}")))?;
+    let raw_ws: String = row
+        .get(1)
+        .map_err(|e| CoreError::Storage(format!("snapshot workspace_id: {e}")))?;
+    let raw_owner: String = row
+        .get(2)
+        .map_err(|e| CoreError::Storage(format!("snapshot owner_id: {e}")))?;
+    let raw_parent: Option<String> = row
+        .get(3)
+        .map_err(|e| CoreError::Storage(format!("snapshot parent_id: {e}")))?;
+    let disk_digest: String = row
+        .get(4)
+        .map_err(|e| CoreError::Storage(format!("snapshot disk_digest: {e}")))?;
+    let disk_size_i64: i64 = row
+        .get(5)
+        .map_err(|e| CoreError::Storage(format!("snapshot disk_size_bytes: {e}")))?;
+    let ws_digest: Option<String> = row
+        .get(6)
+        .map_err(|e| CoreError::Storage(format!("snapshot workspace_digest: {e}")))?;
+    let ws_size_i64: Option<i64> = row
+        .get(7)
+        .map_err(|e| CoreError::Storage(format!("snapshot workspace_size_bytes: {e}")))?;
+    let mem_digest: Option<String> = row
+        .get(8)
+        .map_err(|e| CoreError::Storage(format!("snapshot memory_digest: {e}")))?;
+    let mem_size_i64: Option<i64> = row
+        .get(9)
+        .map_err(|e| CoreError::Storage(format!("snapshot memory_size_bytes: {e}")))?;
+    let backend_driver: String = row
+        .get(10)
+        .map_err(|e| CoreError::Storage(format!("snapshot backend_driver: {e}")))?;
+    let backend_abi: String = row
+        .get(11)
+        .map_err(|e| CoreError::Storage(format!("snapshot backend_abi: {e}")))?;
+    let created_i64: i64 = row
+        .get(12)
+        .map_err(|e| CoreError::Storage(format!("snapshot created_at_ms: {e}")))?;
+
+    let workspace_disk = match (ws_digest, ws_size_i64) {
+        (Some(digest), Some(size)) => Some(DiskSnapshotRef {
+            digest,
+            size_bytes: i64_to_u64(size, "workspace_size_bytes")?,
+        }),
+        _ => None,
+    };
+    let memory = match (mem_digest, mem_size_i64) {
+        (Some(digest), Some(size)) => Some(MemorySnapshotRef {
+            digest,
+            size_bytes: i64_to_u64(size, "memory_size_bytes")?,
+        }),
+        _ => None,
+    };
+
+    Ok(Snapshot {
+        id: SnapshotId::new(raw_id)?,
+        workspace_id: WorkspaceId::new(raw_ws)?,
+        owner_id: OwnerId::new(raw_owner)?,
+        parent: match raw_parent {
+            Some(p) => Some(SnapshotId::new(p)?),
+            None => None,
+        },
+        disk: DiskSnapshotRef {
+            digest: disk_digest,
+            size_bytes: i64_to_u64(disk_size_i64, "disk_size_bytes")?,
+        },
+        workspace_disk,
+        memory,
+        backend_abi: BackendAbiVersion {
+            driver: backend_driver,
+            abi: backend_abi,
+        },
+        created_at_ms: i64_to_u64(created_i64, "created_at_ms")?,
     })
 }
 
 const SELECT_COLUMNS: &str = "id, workspace_id, owner_id, source_json, state, driver, \
     shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount, workspace_fork_path, \
-    default_exec_timeout_ms, created_at_ms, last_active_at_ms, ttl_ms, idle_timeout_ms";
+    parent_snapshot, default_exec_timeout_ms, state_updated_at_ms, created_at_ms, \
+    last_active_at_ms, ttl_ms, idle_timeout_ms";
+
+const SNAPSHOT_COLUMNS: &str = "id, workspace_id, owner_id, parent_id, disk_digest, \
+    disk_size_bytes, workspace_digest, workspace_size_bytes, memory_digest, memory_size_bytes, \
+    backend_driver, backend_abi, created_at_ms";
 
 fn fetch_one(conn: &Connection, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
     let sql = format!("SELECT {SELECT_COLUMNS} FROM sandboxes WHERE id = ?1");
@@ -395,6 +522,23 @@ fn fetch_one(conn: &Connection, id: &SandboxId) -> Result<Option<StoredSandbox>,
     }
 }
 
+fn fetch_one_snapshot(conn: &Connection, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
+    let sql = format!("SELECT {SNAPSHOT_COLUMNS} FROM snapshots WHERE id = ?1");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| CoreError::Storage(format!("prepare snapshot select failed: {e}")))?;
+    let mut rows = stmt
+        .query(params![id.as_str()])
+        .map_err(|e| CoreError::Storage(format!("query snapshot select failed: {e}")))?;
+    match rows
+        .next()
+        .map_err(|e| CoreError::Storage(format!("snapshot row fetch failed: {e}")))?
+    {
+        Some(row) => Ok(Some(row_to_snapshot(row)?)),
+        None => Ok(None),
+    }
+}
+
 #[async_trait]
 impl SandboxStore for SqliteSandboxStore {
     async fn insert(&self, entry: StoredSandbox) -> Result<(), CoreError> {
@@ -404,9 +548,11 @@ impl SandboxStore for SqliteSandboxStore {
             let res = conn.execute(
                 "INSERT INTO sandboxes (
                     id, workspace_id, owner_id, source_json, state, driver,
-                    shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount, workspace_fork_path,
-                    default_exec_timeout_ms, created_at_ms, last_active_at_ms, ttl_ms, idle_timeout_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount,
+                    workspace_fork_path, parent_snapshot,
+                    default_exec_timeout_ms, state_updated_at_ms, created_at_ms,
+                    last_active_at_ms, ttl_ms, idle_timeout_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     entry.record.id.as_str(),
                     entry.record.workspace_id.as_str(),
@@ -420,7 +566,9 @@ impl SandboxStore for SqliteSandboxStore {
                     entry.record.workspace_path,
                     mount_to_str(entry.record.workspace_mount),
                     entry.record.workspace_fork_path,
+                    entry.record.parent_snapshot.as_ref().map(SnapshotId::as_str),
                     u64_to_i64(entry.default_exec_timeout_ms, "default_exec_timeout_ms")?,
+                    u64_to_i64(entry.state_updated_at_ms, "state_updated_at_ms")?,
                     u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
                     u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
                     u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
@@ -463,11 +611,13 @@ impl SandboxStore for SqliteSandboxStore {
                         workspace_path = ?10,
                         workspace_mount = ?11,
                         workspace_fork_path = ?12,
-                        default_exec_timeout_ms = ?13,
-                        created_at_ms = ?14,
-                        last_active_at_ms = ?15,
-                        ttl_ms = ?16,
-                        idle_timeout_ms = ?17
+                        parent_snapshot = ?13,
+                        default_exec_timeout_ms = ?14,
+                        state_updated_at_ms = ?15,
+                        created_at_ms = ?16,
+                        last_active_at_ms = ?17,
+                        ttl_ms = ?18,
+                        idle_timeout_ms = ?19
                      WHERE id = ?1",
                     params![
                         entry.record.id.as_str(),
@@ -482,7 +632,13 @@ impl SandboxStore for SqliteSandboxStore {
                         entry.record.workspace_path,
                         mount_to_str(entry.record.workspace_mount),
                         entry.record.workspace_fork_path,
+                        entry
+                            .record
+                            .parent_snapshot
+                            .as_ref()
+                            .map(SnapshotId::as_str),
                         u64_to_i64(entry.default_exec_timeout_ms, "default_exec_timeout_ms")?,
+                        u64_to_i64(entry.state_updated_at_ms, "state_updated_at_ms")?,
                         u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
                         u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
                         u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
@@ -520,27 +676,34 @@ impl SandboxStore for SqliteSandboxStore {
         id: &SandboxId,
         expected: SandboxState,
         next: SandboxState,
+        now_ms: u64,
         clear_runtime: bool,
     ) -> Result<Option<StoredSandbox>, CoreError> {
         let _ = expected.transition_to(next)?;
         let id = id.clone();
         self.with_conn(move |conn| {
+            let now_i64 = u64_to_i64(now_ms, "state_updated_at_ms")?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
             let sql = if clear_runtime {
                 "UPDATE sandboxes
-                 SET state = ?1, shim_pid = NULL, control_socket = NULL
-                 WHERE id = ?2 AND state = ?3"
+                 SET state = ?1, state_updated_at_ms = ?2, shim_pid = NULL, control_socket = NULL
+                 WHERE id = ?3 AND state = ?4"
             } else {
                 "UPDATE sandboxes
-                 SET state = ?1
-                 WHERE id = ?2 AND state = ?3"
+                 SET state = ?1, state_updated_at_ms = ?2
+                 WHERE id = ?3 AND state = ?4"
             };
             let changed = tx
                 .execute(
                     sql,
-                    params![state_to_str(next), id.as_str(), state_to_str(expected)],
+                    params![
+                        state_to_str(next),
+                        now_i64,
+                        id.as_str(),
+                        state_to_str(expected)
+                    ],
                 )
                 .map_err(|e| CoreError::Storage(format!("conditional transition failed: {e}")))?;
 
@@ -620,6 +783,154 @@ impl SandboxStore for SqliteSandboxStore {
     }
 }
 
+#[async_trait]
+impl SnapshotStore for SqliteSandboxStore {
+    async fn insert_snapshot(&self, snapshot: Snapshot) -> Result<(), CoreError> {
+        self.with_conn(move |conn| {
+            let ws_digest = snapshot.workspace_disk.as_ref().map(|w| w.digest.as_str());
+            let ws_size = match &snapshot.workspace_disk {
+                Some(w) => Some(u64_to_i64(w.size_bytes, "workspace_size_bytes")?),
+                None => None,
+            };
+            let mem_digest = snapshot.memory.as_ref().map(|m| m.digest.as_str());
+            let mem_size = match &snapshot.memory {
+                Some(m) => Some(u64_to_i64(m.size_bytes, "memory_size_bytes")?),
+                None => None,
+            };
+
+            let res = conn.execute(
+                "INSERT INTO snapshots (
+                    id, workspace_id, owner_id, parent_id, disk_digest, disk_size_bytes,
+                    workspace_digest, workspace_size_bytes, memory_digest, memory_size_bytes,
+                    backend_driver, backend_abi, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    snapshot.id.as_str(),
+                    snapshot.workspace_id.as_str(),
+                    snapshot.owner_id.as_str(),
+                    snapshot.parent.as_ref().map(SnapshotId::as_str),
+                    snapshot.disk.digest,
+                    u64_to_i64(snapshot.disk.size_bytes, "disk_size_bytes")?,
+                    ws_digest,
+                    ws_size,
+                    mem_digest,
+                    mem_size,
+                    snapshot.backend_abi.driver,
+                    snapshot.backend_abi.abi,
+                    u64_to_i64(snapshot.created_at_ms, "created_at_ms")?,
+                ],
+            );
+            match res {
+                Ok(_) => Ok(()),
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == ErrorCode::ConstraintViolation =>
+                {
+                    if fetch_one_snapshot(conn, &snapshot.id)?.is_some() {
+                        Err(CoreError::SnapshotAlreadyExists(snapshot.id))
+                    } else if let Some(parent_id) = snapshot.parent {
+                        Err(CoreError::SnapshotNotFound(parent_id))
+                    } else {
+                        Err(CoreError::SnapshotAlreadyExists(snapshot.id))
+                    }
+                }
+                Err(err) => Err(CoreError::Storage(format!("insert snapshot failed: {err}"))),
+            }
+        })
+        .await
+    }
+
+    async fn get_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
+        let id = id.clone();
+        self.with_conn(move |conn| fetch_one_snapshot(conn, &id))
+            .await
+    }
+
+    async fn list_snapshots(&self, owner: Option<&OwnerId>) -> Result<Vec<Snapshot>, CoreError> {
+        let owner = owner.cloned();
+        self.with_conn(move |conn| {
+            let mut results = Vec::new();
+            if let Some(owner_id) = owner {
+                let sql = format!(
+                    "SELECT {SNAPSHOT_COLUMNS} FROM snapshots
+                     WHERE owner_id = ?1
+                     ORDER BY created_at_ms ASC, id ASC"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    CoreError::Storage(format!("prepare snapshot list failed: {e}"))
+                })?;
+                let mut rows = stmt
+                    .query(params![owner_id.as_str()])
+                    .map_err(|e| CoreError::Storage(format!("query snapshot list failed: {e}")))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| CoreError::Storage(format!("snapshot row fetch failed: {e}")))?
+                {
+                    results.push(row_to_snapshot(row)?);
+                }
+            } else {
+                let sql = format!(
+                    "SELECT {SNAPSHOT_COLUMNS} FROM snapshots
+                     ORDER BY created_at_ms ASC, id ASC"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| {
+                    CoreError::Storage(format!("prepare snapshot list failed: {e}"))
+                })?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|e| CoreError::Storage(format!("query snapshot list failed: {e}")))?;
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| CoreError::Storage(format!("snapshot row fetch failed: {e}")))?
+                {
+                    results.push(row_to_snapshot(row)?);
+                }
+            }
+            Ok(results)
+        })
+        .await
+    }
+
+    async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
+        let id = id.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
+            let existing = fetch_one_snapshot(&tx, &id)?;
+            if existing.is_some() {
+                let in_use: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE parent_snapshot = ?1)",
+                        params![id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| {
+                        CoreError::Storage(format!("check snapshot sandbox refs failed: {e}"))
+                    })?;
+                if in_use {
+                    return Err(CoreError::SnapshotInUse(id));
+                }
+
+                match tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id.as_str()]) {
+                    Ok(_) => {}
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == ErrorCode::ConstraintViolation =>
+                    {
+                        return Err(CoreError::SnapshotHasChildren(id));
+                    }
+                    Err(err) => {
+                        return Err(CoreError::Storage(format!("delete snapshot failed: {err}")));
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
+            Ok(existing)
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -658,12 +969,14 @@ mod tests {
                 workspace_path: Some("/tmp/ws".into()),
                 workspace_mount: WorkspaceMountMode::CowFork,
                 workspace_fork_path: Some("/tmp/ws-fork".into()),
+                parent_snapshot: None,
                 created_at_ms: 1_000,
                 last_active_at_ms: 1_000,
                 ttl_ms: 60_000,
                 idle_timeout_ms: 30_000,
             },
             default_exec_timeout_ms: 15_000,
+            state_updated_at_ms: 1_000,
             handle: Some(VmHandle {
                 sandbox_id: SandboxId::new(id)?,
                 driver: "shim:mock".into(),
@@ -671,6 +984,57 @@ mod tests {
                 control_socket: Some("/tmp/fleet-test/s.sock".into()),
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_database_forward_to_v2_preserving_existing_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir(std::env::temp_dir().join(format!("fleet-mig-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let db_path = dir.0.join("state.db");
+
+        // Seed a Phase 2 v1 database (without `parent_snapshot` or `state_updated_at_ms`).
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(SCHEMA_V1)?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sandboxes (
+                    id, workspace_id, owner_id, source_json, state, driver,
+                    default_exec_timeout_ms, created_at_ms, last_active_at_ms, ttl_ms, idle_timeout_ms
+                 ) VALUES (
+                    'sbx_v1', 'ws_1', 'alice', '{\"kind\":\"image\",\"reference\":\"alpine:3.20\"}',
+                    'stopped', 'mock', 60000, 1000, 2000, 60000, 30000
+                 )",
+                [],
+            )?;
+        }
+
+        // Opening with SqliteSandboxStore must transparently migrate v1 -> v2.
+        let store = SqliteSandboxStore::open(&db_path)?;
+        let legacy = store
+            .get(&SandboxId::new("sbx_v1")?)
+            .await?
+            .ok_or("expected migrated v1 sandbox row")?;
+        assert_eq!(legacy.record.state, SandboxState::Stopped);
+        assert_eq!(legacy.record.parent_snapshot, None);
+        assert_eq!(legacy.state_updated_at_ms, 2_000);
+
+        // Inserting new v2 rows works cleanly.
+        let mut new_row = sample_stored("sbx_v2", "alice")?;
+        new_row.record.parent_snapshot = Some(SnapshotId::new("snap_1")?);
+        store.insert(new_row).await?;
+        assert_eq!(
+            store
+                .get(&SandboxId::new("sbx_v2")?)
+                .await?
+                .and_then(|s| s.record.parent_snapshot),
+            Some(SnapshotId::new("snap_1")?)
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -704,20 +1068,74 @@ mod tests {
         assert_eq!(loaded.default_exec_timeout_ms, 15_000);
 
         let stopped = reopened
-            .transition_if_state(&id, SandboxState::Running, SandboxState::Stopping, false)
+            .transition_if_state(
+                &id,
+                SandboxState::Running,
+                SandboxState::Stopping,
+                3_000,
+                false,
+            )
             .await?
             .ok_or("expected Stopping transition")?;
         assert_eq!(stopped.record.state, SandboxState::Stopping);
+        assert_eq!(stopped.state_updated_at_ms, 3_000);
 
         assert!(!reopened.touch_last_active(&id, 9_999).await?);
 
         let final_stopped = reopened
-            .transition_if_state(&id, SandboxState::Stopping, SandboxState::Stopped, true)
+            .transition_if_state(
+                &id,
+                SandboxState::Stopping,
+                SandboxState::Stopped,
+                3_100,
+                true,
+            )
             .await?
             .ok_or("expected Stopped transition")?;
         assert!(final_stopped.record.shim_pid.is_none());
         assert!(final_stopped.record.control_socket.is_none());
         assert!(final_stopped.handle.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enforces_snapshot_lineage_foreign_key_on_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteSandboxStore::open_in_memory()?;
+        let parent_id = SnapshotId::new("snap_parent")?;
+        let child_id = SnapshotId::new("snap_child")?;
+
+        let parent = Snapshot {
+            id: parent_id.clone(),
+            workspace_id: WorkspaceId::new("ws_1")?,
+            owner_id: OwnerId::new("alice")?,
+            parent: None,
+            disk: DiskSnapshotRef {
+                digest: format!("sha256:{}", "a".repeat(64)),
+                size_bytes: 100,
+            },
+            workspace_disk: None,
+            memory: None,
+            backend_abi: BackendAbiVersion {
+                driver: "mock".into(),
+                abi: "v1".into(),
+            },
+            created_at_ms: 1_000,
+        };
+        let mut child = parent.clone();
+        child.id = child_id.clone();
+        child.parent = Some(parent_id.clone());
+
+        store.insert_snapshot(parent).await?;
+        store.insert_snapshot(child).await?;
+
+        assert!(matches!(
+            store.remove_snapshot(&parent_id).await,
+            Err(CoreError::SnapshotHasChildren(_))
+        ));
+
+        assert!(store.remove_snapshot(&child_id).await?.is_some());
+        assert!(store.remove_snapshot(&parent_id).await?.is_some());
         Ok(())
     }
 
@@ -742,10 +1160,22 @@ mod tests {
                     .touch_last_active(&id, 5_000 + u64::from(worker))
                     .await?;
                 let _ = store
-                    .transition_if_state(&id, SandboxState::Running, SandboxState::Stopping, false)
+                    .transition_if_state(
+                        &id,
+                        SandboxState::Running,
+                        SandboxState::Stopping,
+                        5_100,
+                        false,
+                    )
                     .await?;
                 let _ = store
-                    .transition_if_state(&id, SandboxState::Stopping, SandboxState::Stopped, true)
+                    .transition_if_state(
+                        &id,
+                        SandboxState::Stopping,
+                        SandboxState::Stopped,
+                        5_200,
+                        true,
+                    )
                     .await?;
                 let removed = store.remove(&id).await?;
                 assert!(removed.is_some());

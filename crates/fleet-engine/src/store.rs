@@ -1,19 +1,20 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use fleet_core::{CoreError, SandboxRecord, SandboxState, VmHandle};
-use fleet_proto::{OwnerId, SandboxId};
+use fleet_core::{CoreError, SandboxRecord, SandboxState, Snapshot, SnapshotStore, VmHandle};
+use fleet_proto::{OwnerId, SandboxId, SnapshotId};
 use tokio::sync::RwLock;
 
 #[derive(Debug, Clone)]
 pub struct StoredSandbox {
     pub record: SandboxRecord,
     pub default_exec_timeout_ms: u64,
+    pub state_updated_at_ms: u64,
     pub handle: Option<VmHandle>,
 }
 
 /// Persistence seam for sandbox state.
-/// Phase 1 uses `InMemorySandboxStore`; Phase 2 plugs in SQLite WAL (ADR 0005).
+/// Supports both `InMemorySandboxStore` (unit tests) and `SqliteSandboxStore` (WAL mode, ADR 0005).
 #[async_trait]
 pub trait SandboxStore: Send + Sync {
     async fn insert(&self, entry: StoredSandbox) -> Result<(), CoreError>;
@@ -23,16 +24,15 @@ pub trait SandboxStore: Send + Sync {
     async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError>;
 
     /// Updates `last_active_at_ms` strictly if the sandbox is currently `Running`.
-    /// Prevents concurrent in-flight `exec` completions from resurrecting `Stopped`/`Failed` rows.
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError>;
 
-    /// Atomically transitions the sandbox from `expected` to `next`.
-    /// Returns `Ok(None)` if the sandbox no longer exists or is no longer in `expected` state.
+    /// Atomically transitions the sandbox from `expected` to `next`, recording `state_updated_at_ms`.
     async fn transition_if_state(
         &self,
         id: &SandboxId,
         expected: SandboxState,
         next: SandboxState,
+        now_ms: u64,
         clear_runtime: bool,
     ) -> Result<Option<StoredSandbox>, CoreError>;
 
@@ -44,6 +44,7 @@ pub trait SandboxStore: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemorySandboxStore {
     entries: RwLock<HashMap<SandboxId, StoredSandbox>>,
+    snapshots: RwLock<HashMap<SnapshotId, Snapshot>>,
 }
 
 impl InMemorySandboxStore {
@@ -95,6 +96,7 @@ impl SandboxStore for InMemorySandboxStore {
         id: &SandboxId,
         expected: SandboxState,
         next: SandboxState,
+        now_ms: u64,
         clear_runtime: bool,
     ) -> Result<Option<StoredSandbox>, CoreError> {
         let mut guard = self.entries.write().await;
@@ -105,6 +107,7 @@ impl SandboxStore for InMemorySandboxStore {
             return Ok(None);
         }
         entry.record.state = entry.record.state.transition_to(next)?;
+        entry.state_updated_at_ms = now_ms;
         if clear_runtime {
             entry.record.shim_pid = None;
             entry.record.control_socket = None;
@@ -131,6 +134,61 @@ impl SandboxStore for InMemorySandboxStore {
 
     async fn remove(&self, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
         let mut guard = self.entries.write().await;
+        Ok(guard.remove(id))
+    }
+}
+
+#[async_trait]
+impl SnapshotStore for InMemorySandboxStore {
+    async fn insert_snapshot(&self, snapshot: Snapshot) -> Result<(), CoreError> {
+        let mut guard = self.snapshots.write().await;
+        if guard.contains_key(&snapshot.id) {
+            return Err(CoreError::SnapshotAlreadyExists(snapshot.id));
+        }
+        if let Some(parent_id) = &snapshot.parent {
+            if !guard.contains_key(parent_id) {
+                return Err(CoreError::SnapshotNotFound(parent_id.clone()));
+            }
+        }
+        guard.insert(snapshot.id.clone(), snapshot);
+        Ok(())
+    }
+
+    async fn get_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
+        let guard = self.snapshots.read().await;
+        Ok(guard.get(id).cloned())
+    }
+
+    async fn list_snapshots(&self, owner: Option<&OwnerId>) -> Result<Vec<Snapshot>, CoreError> {
+        let guard = self.snapshots.read().await;
+        let mut items: Vec<Snapshot> = guard
+            .values()
+            .filter(|snap| owner.is_none_or(|o| &snap.owner_id == o))
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(items)
+    }
+
+    async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
+        let entries_guard = self.entries.read().await;
+        let in_use = entries_guard
+            .values()
+            .any(|e| e.record.parent_snapshot.as_ref() == Some(id));
+        drop(entries_guard);
+        if in_use {
+            return Err(CoreError::SnapshotInUse(id.clone()));
+        }
+
+        let mut guard = self.snapshots.write().await;
+        let has_children = guard.values().any(|snap| snap.parent.as_ref() == Some(id));
+        if has_children {
+            return Err(CoreError::SnapshotHasChildren(id.clone()));
+        }
         Ok(guard.remove(id))
     }
 }

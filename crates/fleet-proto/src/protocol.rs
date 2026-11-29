@@ -10,6 +10,12 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Maximum permitted length of a single framed payload (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum file payload bytes for a single `FsRead`/`FsWrite` RPC (512 KiB, fitting safely within `MAX_FRAME_BYTES`).
+pub const MAX_FS_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// Maximum directory entries returned in a single `FsList` response so frames stay well below `MAX_FRAME_BYTES`.
+pub const MAX_FS_LIST_ENTRIES: usize = 2_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub command: Vec<String>,
@@ -53,11 +59,41 @@ pub struct ExecResult {
     pub timed_out: bool,
 }
 
+/// NDJSON event emitted by streaming `exec --ndjson` CLI and future SSE/WS APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ExecEvent {
+    Chunk { stream: OutputStream, data: String },
+    Done(ExecResult),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsEntryKind {
+    File,
+    Directory,
+    Symlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub kind: FsEntryKind,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsStat {
+    pub kind: FsEntryKind,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtoErrorCode {
     UnsupportedVersion,
     InvalidRequest,
+    NotFound,
     ExecFailed,
     Internal,
 }
@@ -68,6 +104,10 @@ pub enum AgentRequest {
     Hello { protocol_version: u16 },
     Health,
     Exec(ExecRequest),
+    FsRead { path: String },
+    FsWrite { path: String, data: Vec<u8> },
+    FsList { path: String },
+    FsStat { path: String },
     SyncFs,
     Shutdown,
 }
@@ -84,6 +124,16 @@ pub enum AgentResponse {
     },
     ExecStream(ExecOutputChunk),
     ExecDone(ExecResult),
+    FsReadOk {
+        data: Vec<u8>,
+    },
+    FsWriteOk {
+        bytes_written: usize,
+    },
+    FsListOk {
+        entries: Vec<FsEntry>,
+    },
+    FsStatOk(FsStat),
     SyncFsOk,
     ShutdownAck,
     Error {

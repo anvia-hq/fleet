@@ -3,9 +3,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fleet_core::{CoreError, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle};
+use fleet_core::{
+    CoreError, ExecChunkSink, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+};
 use fleet_proto::codec::{read_frame, write_frame};
-use fleet_proto::{ExecRequest, OutputStream, SandboxId, ShimRequest, ShimResponse};
+use fleet_proto::{ExecRequest, ExecResult, OutputStream, SandboxId, ShimRequest, ShimResponse};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
@@ -125,6 +127,47 @@ impl ShimClient {
         })
         .await
         .map_err(|_| CoreError::Driver("timed out waiting for shim exec response".into()))?
+    }
+
+    pub async fn exec_stream(
+        &self,
+        req: &ExecRequest,
+        on_chunk: ExecChunkSink,
+    ) -> Result<ExecResult, CoreError> {
+        let rpc_budget = match req.timeout_ms {
+            Some(ms) => Duration::from_millis(ms.min(MAX_EXEC_RPC_TIMEOUT_MS))
+                .saturating_add(EXEC_RPC_GRACE),
+            None => DEFAULT_EXEC_RPC_TIMEOUT,
+        };
+
+        timeout(rpc_budget, async {
+            let mut stream = self.connect().await?;
+            write_frame(&mut stream, &ShimRequest::Exec(req.clone())).await?;
+
+            loop {
+                match read_frame::<_, ShimResponse>(&mut stream).await? {
+                    Some(ShimResponse::ExecStream(chunk)) => {
+                        on_chunk(chunk);
+                    }
+                    Some(ShimResponse::ExecDone(result)) => return Ok(result),
+                    Some(ShimResponse::Error { message, .. }) => {
+                        return Err(CoreError::Driver(message));
+                    }
+                    None => {
+                        return Err(CoreError::Driver(
+                            "shim closed connection before completing exec".into(),
+                        ));
+                    }
+                    other => {
+                        return Err(CoreError::Driver(format!(
+                            "unexpected shim exec response: {other:?}"
+                        )));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| CoreError::Driver("timed out waiting for shim exec_stream response".into()))?
     }
 
     pub async fn sync_fs(&self) -> Result<(), CoreError> {
@@ -379,6 +422,16 @@ impl VmDriver for ShimVmDriver {
     async fn exec(&self, handle: &VmHandle, req: &ExecRequest) -> Result<ExecOutcome, CoreError> {
         let client = client_from_handle(handle)?;
         client.exec(req).await
+    }
+
+    async fn exec_stream(
+        &self,
+        handle: &VmHandle,
+        req: &ExecRequest,
+        on_chunk: ExecChunkSink,
+    ) -> Result<ExecResult, CoreError> {
+        let client = client_from_handle(handle)?;
+        client.exec_stream(req, on_chunk).await
     }
 
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError> {
