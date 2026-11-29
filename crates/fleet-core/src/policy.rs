@@ -62,9 +62,9 @@ impl EgressPolicy {
     pub fn validate(&self) -> Result<(), CoreError> {
         if let Self::Allowlist { hosts } = self {
             for host in hosts {
-                if host.is_empty() || host.chars().any(char::is_whitespace) {
+                if !crate::is_valid_host_pattern(host) {
                     return Err(CoreError::InvalidConfig(
-                        "egress allowlist host must be non-empty without whitespace",
+                        "egress allowlist host must be a valid hostname, IP, or *.domain pattern",
                     ));
                 }
             }
@@ -102,10 +102,10 @@ impl SecretBinding {
         if self
             .allowed_hosts
             .iter()
-            .any(|h| h.is_empty() || h.contains('\0') || h.chars().any(char::is_whitespace))
+            .any(|h| !crate::is_valid_host_pattern(h))
         {
             return Err(CoreError::InvalidConfig(
-                "secret binding allowed_hosts entries must be non-empty without whitespace or NUL",
+                "secret binding allowed_hosts entries must be valid hostnames, IPs, or *.domain patterns",
             ));
         }
         Ok(())

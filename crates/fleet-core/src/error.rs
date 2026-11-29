@@ -56,6 +56,9 @@ pub enum CoreError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    #[error("network error: {0}")]
+    Network(String),
+
     #[error("driver error: {0}")]
     Driver(String),
 

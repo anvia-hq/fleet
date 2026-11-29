@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use fleet_core::{
-    BackendAbiVersion, Clock, CoreError, ExecChunkSink, ExecOutcome, ImageSummary, SandboxConfig,
-    SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotStore, StorageDriver,
-    VmCapabilities, VmDriver, WorkspaceDiff, WorkspaceMountMode,
+    BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ImageSummary,
+    NetworkAttachment, NetworkDriver, SandboxConfig, SandboxRecord, SandboxSource, SandboxState,
+    Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, WorkspaceDiff,
+    WorkspaceMountMode,
 };
 use fleet_proto::{ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ pub struct FleetEngine {
     store: Arc<dyn SandboxStore>,
     snapshots: Arc<dyn SnapshotStore>,
     storage: Option<Arc<dyn StorageDriver>>,
+    network: Option<Arc<dyn NetworkDriver>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -40,6 +42,7 @@ impl FleetEngine {
             snapshots: store.clone(),
             store,
             storage: None,
+            network: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -55,6 +58,7 @@ impl FleetEngine {
             snapshots: store.clone(),
             store,
             storage: None,
+            network: None,
             clock,
         }
     }
@@ -74,8 +78,16 @@ impl FleetEngine {
             snapshots: store.clone(),
             store,
             storage: Some(storage),
+            network: None,
             clock,
         }
+    }
+
+    /// Attaches a host-mediated egress & secret proxy driver (`fleet-net`) to this engine.
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<dyn NetworkDriver>) -> Self {
+        self.network = Some(network);
+        self
     }
 
     #[must_use]
@@ -146,16 +158,47 @@ impl FleetEngine {
             }
         }
 
+        let mut runtime_config = config.clone();
+        for secret in &config.secrets {
+            runtime_config
+                .env
+                .insert(secret.env_var.clone(), secret.placeholder.clone());
+        }
+
+        let requires_network =
+            !matches!(config.egress, EgressPolicy::Disabled) || !config.secrets.is_empty();
+        if let Some(network) = &self.network {
+            match network
+                .attach(&config.id, &config.egress, &config.secrets)
+                .await
+            {
+                Ok(Some(attachment)) => apply_network_attachment(&mut runtime_config, &attachment),
+                Ok(None) => {}
+                Err(err) => {
+                    self.mark_create_failed(&mut entry).await;
+                    return Err(err);
+                }
+            }
+        } else if requires_network {
+            self.mark_create_failed(&mut entry).await;
+            return Err(CoreError::Network(
+                "egress allowlist or secret bindings require a configured NetworkDriver".into(),
+            ));
+        }
+
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
         entry.state_updated_at_ms = self.clock.now_ms();
         if let Err(err) = self.store.update(entry.clone()).await {
+            if let Some(network) = &self.network {
+                let _ = network.detach(&config.id).await;
+            }
             if let Some(storage) = &self.storage {
                 let _ = storage.cleanup_sandbox(&config.id).await;
             }
             return Err(err);
         }
 
-        match self.driver.start(&config).await {
+        match self.driver.start(&runtime_config).await {
             Ok(handle) => {
                 let started_now = self.clock.now_ms();
                 entry.record.state = entry.record.state.transition_to(SandboxState::Running)?;
@@ -170,6 +213,9 @@ impl FleetEngine {
                 entry.handle = Some(handle.clone());
                 if let Err(err) = self.store.update(entry.clone()).await {
                     let _ = self.driver.stop(&handle).await;
+                    if let Some(network) = &self.network {
+                        let _ = network.detach(&config.id).await;
+                    }
                     if let Some(storage) = &self.storage {
                         let _ = storage.cleanup_sandbox(&config.id).await;
                     }
@@ -186,6 +232,9 @@ impl FleetEngine {
     }
 
     async fn mark_create_failed(&self, entry: &mut StoredSandbox) {
+        if let Some(network) = &self.network {
+            let _ = network.detach(&entry.record.id).await;
+        }
         if let Some(storage) = &self.storage {
             let _ = storage.cleanup_sandbox(&entry.record.id).await;
         }
@@ -601,6 +650,9 @@ impl FleetEngine {
 
         if let Some(handle) = &stopping.handle {
             if let Err(err) = self.driver.stop(handle).await {
+                if let Some(network) = &self.network {
+                    let _ = network.detach(id).await;
+                }
                 let _ = self
                     .store
                     .transition_if_state(
@@ -613,6 +665,9 @@ impl FleetEngine {
                     .await;
                 return Err(err);
             }
+        }
+        if let Some(network) = &self.network {
+            let _ = network.detach(id).await;
         }
 
         let stopped = self
@@ -677,6 +732,9 @@ impl FleetEngine {
             });
         }
 
+        if let Some(network) = &self.network {
+            let _ = network.detach(id).await;
+        }
         if let Some(storage) = &self.storage {
             storage.cleanup_sandbox(id).await?;
         }
@@ -714,6 +772,9 @@ impl FleetEngine {
                             .await?
                             .is_some()
                         {
+                            if let Some(network) = &self.network {
+                                let _ = network.detach(&entry.record.id).await;
+                            }
                             unlink_stale_socket(entry.record.control_socket.as_deref()).await;
                             warn!(sandbox_id = %entry.record.id, "reconciler detected dead sandbox");
                             report.marked_failed.push(entry.record.id);
@@ -761,6 +822,9 @@ impl FleetEngine {
                             .await?
                             .is_some()
                         {
+                            if let Some(network) = &self.network {
+                                let _ = network.detach(&entry.record.id).await;
+                            }
                             unlink_stale_socket(entry.record.control_socket.as_deref()).await;
                             warn!(
                                 sandbox_id = %entry.record.id,
@@ -804,6 +868,40 @@ impl FleetEngine {
             }
         }
         Ok(entry)
+    }
+}
+
+fn apply_network_attachment(config: &mut SandboxConfig, attachment: &NetworkAttachment) {
+    config
+        .env
+        .insert("HTTP_PROXY".into(), attachment.proxy_url.clone());
+    config
+        .env
+        .insert("http_proxy".into(), attachment.proxy_url.clone());
+    config
+        .env
+        .insert("HTTPS_PROXY".into(), attachment.proxy_url.clone());
+    config
+        .env
+        .insert("https_proxy".into(), attachment.proxy_url.clone());
+    config
+        .env
+        .insert("NO_PROXY".into(), "localhost,127.0.0.1".into());
+    config
+        .env
+        .insert("no_proxy".into(), "localhost,127.0.0.1".into());
+    if let Some(ca_path) = &attachment.ca_cert_path {
+        config.env.insert("SSL_CERT_FILE".into(), ca_path.clone());
+        config
+            .env
+            .insert("NODE_EXTRA_CA_CERTS".into(), ca_path.clone());
+        config
+            .env
+            .insert("CARGO_HTTP_CAINFO".into(), ca_path.clone());
+        config
+            .env
+            .insert("REQUESTS_CA_BUNDLE".into(), ca_path.clone());
+        config.env.insert("CURL_CA_BUNDLE".into(), ca_path.clone());
     }
 }
 
@@ -1361,6 +1459,77 @@ mod tests {
         assert_eq!(failed.state, SandboxState::Failed);
         assert!(failed.rootfs_path.is_none());
         assert!(failed.workspace_fork_path.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn network_driver_injects_only_placeholder_and_detaches_on_stop_and_start_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fleet_core::EgressPolicy;
+        use fleet_net::{HostNetworkDriver, SecretVault};
+
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-eng-net-{}", uuid::Uuid::new_v4())));
+        let certs_dir = tmp.0.join("certs");
+        let vault = SecretVault::new();
+        let raw_secret = "sk-live-super-secret-do-not-leak-99999";
+        let binding =
+            vault.register("OPENAI_API_KEY", raw_secret, vec!["api.openai.com".into()])?;
+        let net = Arc::new(HostNetworkDriver::new(vault, &certs_dir));
+        let driver = Arc::new(MockVmDriver::new());
+        let engine = FleetEngine::new(driver.clone()).with_network(net);
+
+        let mut cfg = test_config("sbx_net_secret", "alice")?;
+        cfg.egress = EgressPolicy::Allowlist {
+            hosts: vec!["api.openai.com".into()],
+        };
+        cfg.secrets = vec![binding.clone()];
+
+        let record = engine.create(cfg).await?;
+        let outcome = engine
+            .exec(&record.id, None, ExecRequest::new(vec!["env".into()]))
+            .await?;
+        let env_text = String::from_utf8_lossy(&outcome.stdout);
+        assert!(
+            !env_text.contains(raw_secret),
+            "raw secret must NEVER appear in guest environment"
+        );
+        assert!(env_text.contains(&format!("OPENAI_API_KEY={}", binding.placeholder)));
+        assert!(env_text.contains("HTTP_PROXY=http://127.0.0.1:"));
+        assert!(env_text.contains("HTTPS_PROXY=http://127.0.0.1:"));
+        assert!(env_text.contains("SSL_CERT_FILE="));
+        assert!(env_text.contains("NODE_EXTRA_CA_CERTS="));
+        assert!(env_text.contains("CARGO_HTTP_CAINFO="));
+
+        let expected_ca = certs_dir.join("sbx_net_secret-ca.pem");
+        assert!(expected_ca.exists());
+
+        engine.stop(&record.id, None).await?;
+        assert!(
+            !expected_ca.exists(),
+            "ephemeral CA cert must be removed when sandbox stops"
+        );
+
+        // On failed driver.start, network attachment and CA file must also be rolled back.
+        driver.fail_next_start();
+        let mut fail_cfg = test_config("sbx_net_fail", "alice")?;
+        fail_cfg.egress = EgressPolicy::Allowlist {
+            hosts: vec!["api.openai.com".into()],
+        };
+        fail_cfg.secrets = vec![binding];
+        assert!(engine.create(fail_cfg).await.is_err());
+        assert!(!certs_dir.join("sbx_net_fail-ca.pem").exists());
+
+        // Engine without a configured NetworkDriver must fail closed on egress allowlist.
+        let unconfigured = FleetEngine::new(Arc::new(MockVmDriver::new()));
+        let mut need_net = test_config("sbx_no_net_drv", "alice")?;
+        need_net.egress = EgressPolicy::Allowlist {
+            hosts: vec!["api.openai.com".into()],
+        };
+        assert!(matches!(
+            unconfigured.create(need_net).await,
+            Err(CoreError::Network(_))
+        ));
         Ok(())
     }
 }

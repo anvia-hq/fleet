@@ -224,13 +224,29 @@ mod tests {
     #[tokio::test]
     async fn isolates_egress_secrets_and_evicts_expired_candidates()
     -> Result<(), Box<dyn std::error::Error>> {
+        use fleet_net::{HostNetworkDriver, SecretVault};
+
+        let certs_dir =
+            std::env::temp_dir().join(format!("fleet-pool-net-{}", uuid::Uuid::new_v4()));
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(certs_dir.clone());
+
         let driver = Arc::new(MockVmDriver::new());
         let clock = Arc::new(FixedClock::new(1_000));
-        let engine = Arc::new(FleetEngine::with_dependencies(
-            driver,
-            Arc::new(InMemorySandboxStore::new()),
-            clock.clone(),
-        ));
+        let net = Arc::new(HostNetworkDriver::new(SecretVault::new(), certs_dir));
+        let engine = Arc::new(
+            FleetEngine::with_dependencies(
+                driver,
+                Arc::new(InMemorySandboxStore::new()),
+                clock.clone(),
+            )
+            .with_network(net),
+        );
         let pool = WarmPool::new(Arc::clone(&engine), 2);
 
         let mut allowlisted = base_template()?;

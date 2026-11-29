@@ -17,6 +17,7 @@ tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+fleet-net.workspace = true
 fleet-storage.workspace = true
 fleet-vmm.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

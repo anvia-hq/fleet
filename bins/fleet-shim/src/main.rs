@@ -57,6 +57,10 @@ struct Args {
 
     #[arg(long, default_value_t = 5000)]
     vsock_port: u32,
+
+    /// Read initial sandbox guest environment map (JSON `BTreeMap<String, String>`) from stdin.
+    #[arg(long)]
+    guest_env_stdin: bool,
 }
 
 struct MockShimState {
@@ -89,6 +93,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+const MAX_GUEST_ENV_JSON_BYTES: u64 = 64 * 1024;
+
+fn read_guest_env_stdin()
+-> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    use std::io::Read;
+
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_GUEST_ENV_JSON_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_GUEST_ENV_JSON_BYTES {
+        return Err("guest env JSON on stdin exceeds 64 KiB limit".into());
+    }
+    if raw.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    Ok(serde_json::from_slice(&raw)?)
+}
+
 async fn run_mock_shim(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = args.socket.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -113,6 +136,9 @@ async fn run_mock_shim(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         memory_mib: args.memory_mib,
         ..ResourceLimits::default()
     };
+    if args.guest_env_stdin {
+        cfg.env = read_guest_env_stdin()?;
+    }
     let handle = driver.start(&cfg).await?;
 
     let listener = UnixListener::bind(&args.socket)?;

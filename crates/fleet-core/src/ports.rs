@@ -6,8 +6,8 @@ use fleet_proto::{
 };
 
 use crate::{
-    CoreError, EgressPolicy, ExecOutcome, ImageSummary, SandboxConfig, SecretBinding, Snapshot,
-    SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
+    CoreError, EgressPolicy, ExecOutcome, ImageSummary, NetworkAttachment, SandboxConfig,
+    SecretBinding, Snapshot, SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
 };
 
 /// Callback sink invoked synchronously as each output chunk arrives during `exec_stream`.
@@ -109,7 +109,7 @@ pub trait SnapshotStore: Send + Sync {
     async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError>;
 }
 
-/// Pluggable host-mediated network & egress proxy port (implemented in Phase 4).
+/// Pluggable host-mediated network & egress proxy port (ADR 0006).
 #[async_trait]
 pub trait NetworkDriver: Send + Sync {
     async fn attach(
@@ -117,7 +117,7 @@ pub trait NetworkDriver: Send + Sync {
         sandbox_id: &SandboxId,
         policy: &EgressPolicy,
         secrets: &[SecretBinding],
-    ) -> Result<(), CoreError>;
+    ) -> Result<Option<NetworkAttachment>, CoreError>;
 
     async fn detach(&self, sandbox_id: &SandboxId) -> Result<(), CoreError>;
 }

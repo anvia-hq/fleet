@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fleet_core::{
-    CoreError, DiffKind, ResourceLimits, SandboxConfig, SandboxSource, VmDriver, WorkspaceMountMode,
+    CoreError, DiffKind, EgressPolicy, ResourceLimits, SandboxConfig, SandboxSource, VmDriver,
+    WorkspaceMountMode,
 };
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
+use fleet_net::{HostNetworkDriver, SecretVault};
 use fleet_proto::{
     ExecEvent, ExecRequest, FsEntryKind, MAX_FS_PAYLOAD_BYTES, OwnerId, SandboxId, SnapshotId,
     WorkspaceId,
@@ -263,6 +265,14 @@ enum Command {
         #[arg(long = "env", value_parser = parse_env_pair)]
         env_vars: Vec<(String, String)>,
 
+        /// Hostnames or wildcard patterns (`*.example.com`) permitted for outbound egress (repeatable).
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+
+        /// Host secret binding in ENV_VAR=host1,host2 format; reads value from host env and injects only a placeholder into the sandbox (repeatable).
+        #[arg(long = "secret", value_parser = parse_secret_spec)]
+        secrets: Vec<(String, Vec<String>)>,
+
         #[arg(long)]
         timeout_ms: Option<u64>,
 
@@ -464,7 +474,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    let engine = build_engine(cli.driver, &data_dir, cli.shim_bin, cli.run_dir)?;
+    let vault = SecretVault::new();
+    let engine = build_engine(
+        cli.driver,
+        &data_dir,
+        cli.shim_bin,
+        cli.run_dir,
+        vault.clone(),
+    )?;
 
     match cli.command {
         Command::Info => unreachable!("handled above"),
@@ -888,6 +905,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             mem,
             cwd,
             env_vars,
+            allow_hosts,
+            secrets,
             timeout_ms,
             cmd,
         } => {
@@ -908,6 +927,28 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 memory_mib: mem,
                 ..ResourceLimits::default()
             };
+            if !secrets.is_empty() && allow_hosts.is_empty() {
+                return Err(
+                    "--secret requires at least one --allow-host to enable mediated egress".into(),
+                );
+            }
+            if !allow_hosts.is_empty() {
+                config.egress = EgressPolicy::Allowlist { hosts: allow_hosts };
+                validate_exec_env_against_network(&env_vars, &secrets)?;
+            }
+            for (env_var, hosts) in secrets {
+                let raw_value = std::env::var(&env_var).map_err(|_| {
+                    format!("host environment variable '{env_var}' is not set for --secret")
+                })?;
+                if raw_value.is_empty() {
+                    return Err(format!(
+                        "host environment variable '{env_var}' must not be empty for --secret"
+                    )
+                    .into());
+                }
+                let binding = vault.register(env_var, raw_value, hosts)?;
+                config.secrets.push(binding);
+            }
 
             let record = engine.create(config).await?;
             let exec_req = build_exec_request(cmd, cwd, env_vars, timeout_ms);
@@ -956,16 +997,16 @@ fn build_engine(
     data_dir: &std::path::Path,
     shim_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
+    vault: SecretVault,
 ) -> Result<FleetEngine, CoreError> {
     let vm_driver = build_vm_driver(driver, shim_bin, run_dir)?;
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
-    Ok(FleetEngine::with_storage(
-        vm_driver,
-        store,
-        storage,
-        Arc::new(SystemClock),
-    ))
+    let network = Arc::new(HostNetworkDriver::new(vault, data_dir.join("certs")));
+    Ok(
+        FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
+            .with_network(network),
+    )
 }
 
 fn default_data_dir() -> PathBuf {
@@ -1108,6 +1149,58 @@ fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
     Ok((k.to_string(), v.to_string()))
 }
 
+fn validate_exec_env_against_network(
+    env_vars: &[(String, String)],
+    secrets: &[(String, Vec<String>)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    const RESERVED_NET_ENV: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "CARGO_HTTP_CAINFO",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+    ];
+    for (key, _) in env_vars {
+        if secrets.iter().any(|(s, _)| s == key) {
+            return Err(format!("--env '{key}' must not collide with --secret '{key}'").into());
+        }
+        if RESERVED_NET_ENV
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+        {
+            return Err(format!(
+                "--env '{key}' is managed by the host egress proxy when --allow-host is active"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_secret_spec(raw: &str) -> Result<(String, Vec<String>), String> {
+    let Some((env_var, hosts_raw)) = raw.split_once('=') else {
+        return Err(format!("expected ENV_VAR=host1,host2, got '{raw}'"));
+    };
+    if env_var.is_empty() || env_var.contains('\0') {
+        return Err("secret env var name must not be empty".into());
+    }
+    let hosts: Vec<String> = hosts_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(String::from)
+        .collect();
+    if hosts.is_empty() {
+        return Err(format!(
+            "secret '{env_var}' must specify at least one allowed host"
+        ));
+    }
+    Ok((env_var.to_string(), hosts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1211,18 @@ mod tests {
         assert_eq!(cleaned, "alice-smith");
         let owner = OwnerId::new(cleaned)?;
         assert_eq!(owner.as_str(), "alice-smith");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_secret_specs_strictly() -> Result<(), String> {
+        let (var, hosts) = parse_secret_spec("OPENAI_API_KEY=api.openai.com,*.openai.com")?;
+        assert_eq!(var, "OPENAI_API_KEY");
+        assert_eq!(hosts, vec!["api.openai.com", "*.openai.com"]);
+
+        assert!(parse_secret_spec("OPENAI_API_KEY").is_err());
+        assert!(parse_secret_spec("=api.openai.com").is_err());
+        assert!(parse_secret_spec("OPENAI_API_KEY=").is_err());
         Ok(())
     }
 }

@@ -9,6 +9,7 @@ crates/
 ├── fleet-proto/    # Versioned vsock/shim RPC protocol + validated IDs + NDJSON exec events
 ├── fleet-core/     # Pure domain models, lifecycle state machine, policies, driver traits (no I/O)
 ├── fleet-storage/  # OCI Registry v2 puller, content-addressed store, APFS/Linux CoW forks & snapshots
+├── fleet-net/      # Host egress allowlist proxy, connect-time SSRF guard & placeholder secret injection
 ├── fleet-vmm/      # Pluggable VmDriver impls (mock, streaming shim client, optional `libkrun` FFI)
 ├── fleet-agent/    # Guest PID 1 agent serving fleet-proto RPC (exec, fs, sync, shutdown)
 └── fleet-engine/   # Orchestration engine, SQLite WAL sandbox/snapshot store, WarmPool & reconciler
@@ -34,6 +35,12 @@ cargo run -p fleet-cli -- info --json
 
 # Pull an OCI image into the local content-addressed cache
 cargo run -p fleet-cli -- image pull alpine:3.20 --json
+
+# Ephemeral run with host-mediated egress allowlist & zero-leak secret placeholder injection
+OPENAI_API_KEY="sk-host-only" cargo run -p fleet-cli -- run \
+  --allow-host api.openai.com \
+  --secret OPENAI_API_KEY=api.openai.com \
+  -- env
 
 # Stateful workflow with CoW workspace fork, snapshots, forking, fs sync, and NDJSON streaming
 cargo run -p fleet-cli -- create --id demo --workspace-dir . --json

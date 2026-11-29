@@ -353,6 +353,17 @@ impl VmDriver for ShimVmDriver {
         }
 
         let mut cmd = Command::new(&self.config.shim_binary);
+        // Strip inherited host environment so raw host secrets NEVER leak into `fleet-shim`
+        // (`/proc/<pid>/environ`). Forward only minimal operational variables.
+        cmd.env_clear();
+        for key in ["PATH", "RUST_LOG", "TMPDIR", "HOME"] {
+            if config.secrets.iter().any(|s| s.env_var == key) {
+                continue;
+            }
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.arg("--sandbox-id")
             .arg(config.id.as_str())
             .arg("--socket")
@@ -363,7 +374,8 @@ impl VmDriver for ShimVmDriver {
             .arg(config.limits.vcpus.to_string())
             .arg("--memory-mib")
             .arg(config.limits.memory_mib.to_string())
-            .stdin(Stdio::null())
+            .arg("--guest-env-stdin")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
@@ -373,6 +385,19 @@ impl VmDriver for ShimVmDriver {
                 self.config.shim_binary.display()
             ))
         })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let env_json = serde_json::to_vec(&config.env).map_err(|err| {
+                CoreError::Driver(format!("failed serializing guest env for shim: {err}"))
+            })?;
+            if let Err(err) = stdin.write_all(&env_json).await {
+                let _ = child.kill().await;
+                return Err(CoreError::Driver(format!(
+                    "failed piping guest env to fleet-shim: {err}"
+                )));
+            }
+            let _ = stdin.shutdown().await;
+        }
         let expected_pid = child.id().ok_or_else(|| {
             CoreError::Driver("spawned fleet-shim process did not report a PID".into())
         })?;

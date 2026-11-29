@@ -78,8 +78,23 @@ impl SandboxConfig {
         }
         self.limits.validate()?;
         self.egress.validate()?;
+        if !self.secrets.is_empty() && matches!(self.egress, EgressPolicy::Disabled) {
+            return Err(CoreError::InvalidConfig(
+                "secret bindings require EgressPolicy::Allowlist",
+            ));
+        }
+        let mut seen_secret_vars = std::collections::BTreeSet::new();
+        let mut seen_placeholders = std::collections::BTreeSet::new();
         for secret in &self.secrets {
             secret.validate()?;
+            if !seen_secret_vars.insert(secret.env_var.as_str()) {
+                return Err(CoreError::InvalidConfig("duplicate secret binding env_var"));
+            }
+            if !seen_placeholders.insert(secret.placeholder.as_str()) {
+                return Err(CoreError::InvalidConfig(
+                    "duplicate secret binding placeholder",
+                ));
+            }
             if self.env.contains_key(&secret.env_var) {
                 return Err(CoreError::InvalidConfig(
                     "secret binding env_var must not collide with explicit sandbox env",
@@ -233,4 +248,12 @@ pub struct ImageSummary {
     pub digest: String,
     pub layer_count: usize,
     pub total_bytes: u64,
+}
+
+/// Host proxy and ephemeral CA metadata attached to a sandbox when egress is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkAttachment {
+    pub proxy_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
 }

@@ -252,3 +252,124 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     assert_eq!(snap_del["deleted"], true);
     Ok(())
 }
+
+#[test]
+fn run_with_allowlist_and_secret_injects_only_placeholder_and_cleans_up_ca()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fleet_bin = PathBuf::from(env!("CARGO_BIN_EXE_fleet"));
+    let shim_bin = fleet_bin
+        .parent()
+        .ok_or("fleet binary has no parent dir")?
+        .join("fleet-shim");
+    if !shim_bin.exists() {
+        let status = Command::new("cargo")
+            .args(["build", "-p", "fleet-shim"])
+            .status()?;
+        assert!(status.success(), "failed building fleet-shim");
+    }
+
+    let tmp_root = PathBuf::from(format!("/tmp/fleet-cli-net-e2e-{}", std::process::id()));
+    let data_dir = tmp_root.join("data");
+    let run_dir = tmp_root.join("run");
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(tmp_root.clone());
+
+    let raw_secret = "sk-host-only-super-secret-value-42";
+    // Exercise the default `--driver shim` path end-to-end: proves `fleet-shim` receives
+    // ONLY placeholder/proxy/CA env via stdin and never leaks the raw host secret.
+    for (driver, sbx_id) in [("mock", "sbx-net-mock"), ("shim", "sbx-net-shim")] {
+        let output = Command::new(&fleet_bin)
+            .env("FLEET_TEST_API_KEY", raw_secret)
+            .arg("--json")
+            .arg("--driver")
+            .arg(driver)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--run-dir")
+            .arg(&run_dir)
+            .arg("--shim-bin")
+            .arg(&shim_bin)
+            .args([
+                "run",
+                "--id",
+                sbx_id,
+                "--owner",
+                "alice",
+                "--allow-host",
+                "api.example.com",
+                "--secret",
+                "FLEET_TEST_API_KEY=api.example.com",
+                "--",
+                "env",
+            ])
+            .output()?;
+
+        assert!(
+            output.status.success(),
+            "fleet --driver {driver} run failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let guest_env = json["stdout"]
+            .as_str()
+            .ok_or("expected stdout string in JSON output")?;
+        assert!(
+            !guest_env.contains(raw_secret),
+            "raw secret value must NEVER appear in sandbox environment ({driver})"
+        );
+        assert!(guest_env.contains("FLEET_TEST_API_KEY=__FLEET_SECRET_"));
+        assert!(guest_env.contains("HTTP_PROXY=http://127.0.0.1:"));
+        assert!(guest_env.contains("HTTPS_PROXY=http://127.0.0.1:"));
+        assert!(guest_env.contains("SSL_CERT_FILE="));
+        assert!(
+            !data_dir.join(format!("certs/{sbx_id}-ca.pem")).exists(),
+            "ephemeral CA cert must be cleaned up when ephemeral run exits ({driver})"
+        );
+    }
+
+    // Passing --secret without --allow-host must fail closed.
+    let rejected = Command::new(&fleet_bin)
+        .env("FLEET_TEST_API_KEY", raw_secret)
+        .arg("--driver")
+        .arg("mock")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "run",
+            "--owner",
+            "alice",
+            "--secret",
+            "FLEET_TEST_API_KEY=api.example.com",
+            "--",
+            "true",
+        ])
+        .output()?;
+    assert!(!rejected.status.success());
+
+    // Passing --env HTTP_PROXY=... alongside --allow-host must fail closed.
+    let proxy_override = Command::new(&fleet_bin)
+        .arg("--driver")
+        .arg("mock")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "run",
+            "--owner",
+            "alice",
+            "--allow-host",
+            "api.example.com",
+            "--env",
+            "HTTP_PROXY=http://evil.local:8080",
+            "--",
+            "true",
+        ])
+        .output()?;
+    assert!(!proxy_override.status.success());
+    Ok(())
+}
