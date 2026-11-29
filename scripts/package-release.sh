@@ -76,13 +76,13 @@ BIN_DIR="${TARGET_DIR}/${PROFILE}"
 AGENT_BIN="${TARGET_DIR}/guest/fleet-agent"
 DIST_DIR="${FLEET_DIST_DIR:-${REPO_ROOT}/dist}"
 
-for bin in fleet fleet-shim fleet-server; do
+for bin in fleet fleet-shim fleet-server fleet-mcp; do
   if [[ ! -x "${BIN_DIR}/${bin}" ]]; then
     echo "ERROR: missing built binary: ${BIN_DIR}/${bin}" >&2
     if [[ "${PROFILE}" == "release" ]]; then
-      echo "Build the workspace first: cargo build --release -p fleet-cli -p fleet-shim -p fleet-server" >&2
+      echo "Build the workspace first: cargo build --release -p fleet-cli -p fleet-shim -p fleet-server -p fleet-mcp" >&2
     else
-      echo "Build the workspace first: cargo build -p fleet-cli -p fleet-shim -p fleet-server" >&2
+      echo "Build the workspace first: cargo build -p fleet-cli -p fleet-shim -p fleet-server -p fleet-mcp" >&2
     fi
     exit 1
   fi
@@ -110,6 +110,7 @@ mkdir -p -- "${PKG_ROOT}/bin"
 install -m 0755 -- "${BIN_DIR}/fleet" "${PKG_ROOT}/bin/fleet"
 install -m 0755 -- "${BIN_DIR}/fleet-shim" "${PKG_ROOT}/bin/fleet-shim"
 install -m 0755 -- "${BIN_DIR}/fleet-server" "${PKG_ROOT}/bin/fleet-server"
+install -m 0755 -- "${BIN_DIR}/fleet-mcp" "${PKG_ROOT}/bin/fleet-mcp"
 install -m 0755 -- "${AGENT_BIN}" "${PKG_ROOT}/bin/fleet-agent-linux-${GUEST_ARCH}"
 install -m 0644 -- "${REPO_ROOT}/README.md" "${PKG_ROOT}/README.md"
 

@@ -457,6 +457,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "fleet-engine",
+ "fleet-net",
+ "fleet-proto",
+ "fleet-server",
+ "fleet-storage",
+ "fleet-vmm",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "fleet-net"
 version = "0.1.0"
 dependencies = [

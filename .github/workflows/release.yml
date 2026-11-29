@@ -95,12 +95,12 @@ jobs:
       - name: Build release host binaries (macOS with libkrun)
         if: runner.os == 'macOS' && matrix.libkrun
         run: |
-          cargo build --release -p fleet-cli -p fleet-server
+          cargo build --release -p fleet-cli -p fleet-server -p fleet-mcp
           ./scripts/build-libkrun-macos.sh release
 
       - name: Build release host binaries (Linux)
         if: runner.os == 'Linux'
-        run: cargo build --release -p fleet-cli -p fleet-shim -p fleet-server
+        run: cargo build --release -p fleet-cli -p fleet-shim -p fleet-server -p fleet-mcp
 
       - name: Package release archive
         env:

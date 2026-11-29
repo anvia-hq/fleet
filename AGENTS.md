@@ -28,6 +28,7 @@ Always consult the relevant docs before making changes:
   - [0004: CoW disk snapshots, workspace forks, and tiered fast restore](./docs/decision/0004-cow-disk-snapshots-and-tiered-restore.md)
   - [0005: SQLite WAL metadata store and crash-recovery reconciler](./docs/decision/0005-sqlite-wal-state-and-reconciler.md)
   - [0006: Host-mediated egress proxy and placeholder-based secret injection](./docs/decision/0006-host-mediated-egress-and-secret-injection.md)
+  - [0008: MCP stdio server as a thin adapter over the in-process `fleet-server` router](./docs/decision/0008-mcp-stdio-server-over-in-process-router.md)
 - **Engineering Rules — [`docs/rules/`](./docs/rules/README.md)**
   - [Architecture boundaries & crate DAG](./docs/rules/architecture-boundaries.md)
   - [Rust 2024, error handling, testing & Nix standards](./docs/rules/rust-and-quality.md)
@@ -50,14 +51,17 @@ crates/
 bins/
 ├── fleet-shim/     # Per-VM supervisor process spawned by fleet-engine
 ├── fleet-cli/      # Thin CLI adapter over fleet-engine (built first)
-└── fleet-server/   # Thin Axum HTTP/SSE/WS adapter over fleet-engine (built later)
+├── fleet-server/   # Thin Axum HTTP/SSE/WS adapter over fleet-engine (built later)
+└── fleet-mcp/      # Thin MCP stdio adapter reusing the fleet-server router in-process
+
+skills/fleet-sandbox/  # Agent skill + references for using fleet (keep in sync with CLI/MCP changes)
 ```
 
 ---
 
 ## Non-Negotiable Invariants
 
-1. **Strict layer separation:** `fleet-core` must have zero I/O, zero FFI, and zero hypervisor/OS leakage. `fleet-cli` and `fleet-server` must remain thin transport shells over `fleet-engine`.
+1. **Strict layer separation:** `fleet-core` must have zero I/O, zero FFI, and zero hypervisor/OS leakage. `fleet-cli`, `fleet-server`, and `fleet-mcp` must remain thin transport shells over `fleet-engine`.
 2. **Per-VM shim isolation:** Never boot `libkrun` or another VMM directly inside `fleet-cli` or `fleet-server`; always spawn `fleet-shim`.
 3. **Control plane over `virtio-vsock`:** Host ↔ guest RPC runs exclusively over versioned `vsock` streams (`fleet-proto`), never SSH or guest TCP.
 4. **CoW workspace isolation & fast snapshots:** Concurrent sandboxes must get CoW workspace forks (`clonefile` on macOS APFS, `overlayfs`/reflink on Linux), never shared RW host mounts by default. Keep `Snapshot` capability-aware (`disk` + optional `memory`).
