@@ -61,7 +61,13 @@ claude mcp add fleet -- fleet-mcp --workspace-root ~/projects
 
 The agent gets tools such as `sandbox_create`, `sandbox_exec`, `fs_write`, `sandbox_diff`, and `snapshot_fork`. Host paths stay inside the workspace root, secrets must be allowlisted by you with `--allow-secret-env`, and the agent cannot pick its own owner identity.
 
-An agent skill that teaches any agent how to use fleet well lives in [`skill/`](./skill/SKILL.md).
+Install the agent skill, which teaches any coding agent how to use fleet well:
+
+```sh
+npx skills add anvia-hq/fleet --skill fleet-sandbox
+```
+
+Its source lives in [`skills/fleet-sandbox/`](./skills/fleet-sandbox/SKILL.md).
 
 ## Platforms
 

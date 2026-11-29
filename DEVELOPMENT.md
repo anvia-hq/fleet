@@ -22,7 +22,7 @@ bins/
 ├── fleet-server/   # Thin Axum HTTP/SSE/WebSocket API server over fleet-engine with background reaper
 └── fleet-mcp/      # Thin MCP stdio server; dispatches tool calls through the in-process fleet-server router
 
-skill/              # Agent skill (SKILL.md + references) teaching agents to use fleet
+skills/fleet-sandbox/  # Agent skill (SKILL.md + references) teaching agents to use fleet
 ```
 
 ## Setup
@@ -185,7 +185,7 @@ When changing native dependencies, guest cross-compilation targets, or packaging
 - No `.unwrap()` in non-test code.
 - `fleet-core` stays free of I/O; `fleet-cli` and `fleet-server` stay thin over `fleet-engine`.
 - Never boot a VMM inside the CLI, server, or MCP process; always spawn `fleet-shim`.
-- Keep `skill/` in sync when tool names, CLI flags, or limits change.
+- Keep `skills/fleet-sandbox/` in sync when tool names, CLI flags, or limits change.
 - Record architecture changes as a new numbered ADR in `docs/decision/`.
 
 ## License

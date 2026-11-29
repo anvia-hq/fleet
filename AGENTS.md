@@ -54,7 +54,7 @@ bins/
 ├── fleet-server/   # Thin Axum HTTP/SSE/WS adapter over fleet-engine (built later)
 └── fleet-mcp/      # Thin MCP stdio adapter reusing the fleet-server router in-process
 
-skill/              # Agent skill + references for using fleet (keep in sync with CLI/MCP changes)
+skills/fleet-sandbox/  # Agent skill + references for using fleet (keep in sync with CLI/MCP changes)
 ```
 
 ---
