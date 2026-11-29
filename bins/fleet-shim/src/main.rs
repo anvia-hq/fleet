@@ -1,8 +1,9 @@
+mod firecracker_supervisor;
 mod proxy_bridge;
 mod supervisor;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,9 +24,13 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+use crate::firecracker_supervisor::{
+    FirecrackerSupervisorConfig, capture_firecracker_memory_snapshot, start_firecracker_vm,
+};
 use crate::supervisor::{
-    LibkrunSupervisorConfig, bind_private_unix_listener, connect_agent_session,
-    prepare_socket_path, start_libkrun_vm, validate_unix_socket_path_len,
+    GuestVsockTransport, LibkrunSupervisorConfig, bind_private_unix_listener,
+    connect_agent_session_over, prepare_socket_path, start_libkrun_vm,
+    validate_unix_socket_path_len,
 };
 
 const MAX_GUEST_ENV_JSON_BYTES: u64 = 64 * 1024;
@@ -41,6 +46,7 @@ const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 enum DriverKind {
     Mock,
     Libkrun,
+    Firecracker,
 }
 
 impl DriverKind {
@@ -48,6 +54,7 @@ impl DriverKind {
         match self {
             Self::Mock => "mock",
             Self::Libkrun => "libkrun",
+            Self::Firecracker => "firecracker",
         }
     }
 }
@@ -104,6 +111,34 @@ struct Args {
     #[arg(long)]
     console_log: Option<PathBuf>,
 
+    /// Firecracker executable path (`--driver firecracker`).
+    #[arg(long, default_value = "firecracker")]
+    firecracker_bin: PathBuf,
+
+    /// Uncompressed Linux kernel (`vmlinux`) path for `--driver firecracker`.
+    #[arg(long)]
+    kernel: Option<PathBuf>,
+
+    /// Optional initrd path for `--driver firecracker`.
+    #[arg(long)]
+    initrd: Option<PathBuf>,
+
+    /// Firecracker Tier 3 memory snapshot vCPU/device state path (`--driver firecracker`).
+    #[arg(long)]
+    restore_state: Option<PathBuf>,
+
+    /// Firecracker Tier 3 memory snapshot RAM backing file path (`--driver firecracker`).
+    #[arg(long)]
+    restore_mem: Option<PathBuf>,
+
+    /// Firecracker Tier 3 memory snapshot CoW-cloned ext4 rootfs image (`--driver firecracker`).
+    #[arg(long)]
+    restore_rootfs: Option<PathBuf>,
+
+    /// Ephemeral host CA certificate PEM pushed to guest `/etc/fleet/ca.pem` (`--driver firecracker`).
+    #[arg(long)]
+    ca_cert: Option<PathBuf>,
+
     /// Read initial sandbox guest environment map (JSON `BTreeMap<String, String>`) from stdin.
     #[arg(long)]
     guest_env_stdin: bool,
@@ -119,7 +154,13 @@ enum ShimBackend {
         handle: VmHandle,
     },
     Libkrun {
-        vsock_socket: PathBuf,
+        transport: GuestVsockTransport,
+    },
+    Firecracker {
+        api_socket: PathBuf,
+        vm_workdir: PathBuf,
+        transport: GuestVsockTransport,
+        guest_env: BTreeMap<String, String>,
     },
 }
 
@@ -157,6 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.driver {
         DriverKind::Mock => runtime.block_on(run_mock_shim(args, guest_env)),
         DriverKind::Libkrun => runtime.block_on(run_libkrun_shim(args, guest_env)),
+        DriverKind::Firecracker => runtime.block_on(run_firecracker_shim(args, guest_env)),
     }
 }
 
@@ -261,7 +303,7 @@ async fn run_libkrun_shim(
         sandbox_id: args.sandbox_id.clone(),
         driver_label: args.driver.as_str(),
         backend: ShimBackend::Libkrun {
-            vsock_socket: vm.vsock_socket.clone(),
+            transport: GuestVsockTransport::DirectUnix(vm.vsock_socket.clone()),
         },
     });
 
@@ -275,6 +317,59 @@ async fn run_libkrun_shim(
     .await;
 
     // Stop microVM + kill fallback + clean up sockets/logs BEFORE sending StopAck!
+    vm.shutdown_and_cleanup(&args.socket).await;
+    let _ = vm_stopped_tx.send(true);
+    for handle in stop_ack_handles {
+        let _ = timeout(Duration::from_secs(1), handle).await;
+    }
+
+    result
+}
+
+async fn run_firecracker_shim(
+    args: Args,
+    guest_env: BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (listener, mut vm) = start_firecracker_vm(FirecrackerSupervisorConfig {
+        sandbox_id: args.sandbox_id.clone(),
+        socket: args.socket.clone(),
+        firecracker_bin: args.firecracker_bin,
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
+        kernel: args.kernel,
+        initrd: args.initrd,
+        rootfs: args.rootfs,
+        vsock_socket: args.vsock_socket,
+        vsock_port: args.vsock_port,
+        proxy_target: args.proxy_target,
+        proxy_vsock_port: args.proxy_vsock_port,
+        ca_cert: args.ca_cert,
+        restore_state: args.restore_state,
+        restore_mem: args.restore_mem,
+        restore_rootfs: args.restore_rootfs,
+    })
+    .await?;
+
+    let state = Arc::new(ShimState {
+        sandbox_id: args.sandbox_id.clone(),
+        driver_label: args.driver.as_str(),
+        backend: ShimBackend::Firecracker {
+            api_socket: vm.api_socket.clone(),
+            vm_workdir: vm.vm_workdir.clone(),
+            transport: vm.transport(),
+            guest_env,
+        },
+    });
+
+    let (vm_stopped_tx, vm_stopped_rx) = watch::channel(false);
+    let (result, stop_ack_handles) = serve_control_loop(
+        listener,
+        Arc::clone(&state),
+        Some(&mut vm.child),
+        vm_stopped_rx,
+    )
+    .await;
+
     vm.shutdown_and_cleanup(&args.socket).await;
     let _ = vm_stopped_tx.send(true);
     for handle in stop_ack_handles {
@@ -317,7 +412,11 @@ async fn serve_control_loop(
         let accept_res = tokio::select! {
             res = listener.accept() => res,
             _ = child_exit_fut => {
-                info!(sandbox_id = %state.sandbox_id, "libkrun child exited; stopping shim");
+                info!(
+                    sandbox_id = %state.sandbox_id,
+                    driver = state.driver_label,
+                    "VM child exited; stopping shim"
+                );
                 let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
@@ -485,14 +584,19 @@ where
                         }
                     }
                 }
-                ShimBackend::Libkrun { vsock_socket } => {
-                    forward_exec_to_guest(
-                        &mut stream_wr,
-                        vsock_socket,
-                        exec_req,
-                        shutdown_rx.clone(),
-                    )
-                    .await?;
+                ShimBackend::Libkrun { transport } => {
+                    forward_exec_to_guest(&mut stream_wr, transport, exec_req, shutdown_rx.clone())
+                        .await?;
+                }
+                ShimBackend::Firecracker {
+                    transport,
+                    guest_env,
+                    ..
+                } => {
+                    let mut merged = exec_req;
+                    merge_baseline_env(&mut merged.env, guest_env);
+                    forward_exec_to_guest(&mut stream_wr, transport, merged, shutdown_rx.clone())
+                        .await?;
                 }
             },
             ShimRequest::PtyOpen(pty_req) => {
@@ -508,12 +612,28 @@ where
                         )
                         .await?;
                     }
-                    ShimBackend::Libkrun { vsock_socket } => {
+                    ShimBackend::Libkrun { transport } => {
                         forward_pty_to_guest(
                             &mut client_reader,
                             &mut stream_wr,
-                            vsock_socket,
+                            transport,
                             pty_req,
+                            shutdown_rx.clone(),
+                        )
+                        .await?;
+                    }
+                    ShimBackend::Firecracker {
+                        transport,
+                        guest_env,
+                        ..
+                    } => {
+                        let mut merged = pty_req;
+                        merge_baseline_env(&mut merged.env, guest_env);
+                        forward_pty_to_guest(
+                            &mut client_reader,
+                            &mut stream_wr,
+                            transport,
+                            merged,
                             shutdown_rx.clone(),
                         )
                         .await?;
@@ -547,8 +667,60 @@ where
                         .await?;
                     }
                 },
-                ShimBackend::Libkrun { vsock_socket } => {
-                    forward_sync_to_guest(&mut stream_wr, vsock_socket).await?;
+                ShimBackend::Libkrun { transport } | ShimBackend::Firecracker { transport, .. } => {
+                    forward_sync_to_guest(&mut stream_wr, transport).await?;
+                }
+            },
+            ShimRequest::MemorySnapshot {
+                state_path,
+                mem_path,
+                disk_path,
+            } => match &state.backend {
+                ShimBackend::Firecracker {
+                    api_socket,
+                    vm_workdir,
+                    ..
+                } => {
+                    match capture_firecracker_memory_snapshot(
+                        api_socket,
+                        vm_workdir,
+                        &state_path,
+                        &mem_path,
+                        disk_path.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok((state_bytes, mem_bytes)) => {
+                            write_frame(
+                                &mut stream_wr,
+                                &ShimResponse::MemorySnapshotOk {
+                                    state_bytes,
+                                    mem_bytes,
+                                },
+                            )
+                            .await?;
+                        }
+                        Err(message) => {
+                            write_frame(
+                                &mut stream_wr,
+                                &ShimResponse::Error {
+                                    code: ProtoErrorCode::Internal,
+                                    message,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                ShimBackend::Mock { .. } | ShimBackend::Libkrun { .. } => {
+                    write_frame(
+                        &mut stream_wr,
+                        &ShimResponse::Error {
+                            code: ProtoErrorCode::InvalidRequest,
+                            message: "live memory-state snapshots are only supported with --driver firecracker".into(),
+                        },
+                    )
+                    .await?;
                 }
             },
             ShimRequest::Stop => {
@@ -569,9 +741,39 @@ where
     Ok(())
 }
 
+fn merge_baseline_env(
+    request_env: &mut BTreeMap<String, String>,
+    baseline: &BTreeMap<String, String>,
+) {
+    const RESERVED_NET_ENV: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "CARGO_HTTP_CAINFO",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+    ];
+    for (key, value) in baseline {
+        if RESERVED_NET_ENV
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+        {
+            request_env.insert(key.clone(), value.clone());
+        } else {
+            request_env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+}
+
 async fn forward_exec_to_guest<W>(
     client: &mut W,
-    vsock_socket: &Path,
+    transport: &GuestVsockTransport,
     exec_req: fleet_proto::ExecRequest,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ProtoError>
@@ -585,7 +787,7 @@ where
         None => DEFAULT_GUEST_EXEC_TIMEOUT,
     };
 
-    let mut guest = match connect_agent_session(vsock_socket).await {
+    let mut guest = match connect_agent_session_over(transport).await {
         Ok(s) => s,
         Err(err) => {
             write_frame(
@@ -846,7 +1048,7 @@ where
 async fn forward_pty_to_guest<R, W>(
     client_reader: &mut FrameReader<R>,
     client_wr: &mut W,
-    vsock_socket: &Path,
+    transport: &GuestVsockTransport,
     pty_req: PtyOpenRequest,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ProtoError>
@@ -854,7 +1056,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut guest = match connect_agent_session(vsock_socket).await {
+    let mut guest = match connect_agent_session_over(transport).await {
         Ok(s) => s,
         Err(err) => {
             write_frame(
@@ -1057,11 +1259,14 @@ where
     }
 }
 
-async fn forward_sync_to_guest<W>(client: &mut W, vsock_socket: &Path) -> Result<(), ProtoError>
+async fn forward_sync_to_guest<W>(
+    client: &mut W,
+    transport: &GuestVsockTransport,
+) -> Result<(), ProtoError>
 where
     W: AsyncWrite + Unpin,
 {
-    let mut guest = match connect_agent_session(vsock_socket).await {
+    let mut guest = match connect_agent_session_over(transport).await {
         Ok(s) => s,
         Err(err) => {
             write_frame(

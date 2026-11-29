@@ -26,6 +26,32 @@ impl SandboxSource {
     }
 }
 
+/// Verified host paths for restoring a Tier 3 live memory + vCPU snapshot (ADR 0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRestoreSpec {
+    pub state_path: String,
+    pub mem_path: String,
+    /// Optional CoW-cloned block-device rootfs image captured at the exact paused instant as `mem_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_image_path: Option<String>,
+    pub digest: String,
+}
+
+/// Options controlling snapshot capture (Tier 1 disk-only vs Tier 3 disk + live memory).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotOptions {
+    #[serde(default)]
+    pub include_memory: bool,
+}
+
+/// Options controlling fork restore behavior when a parent snapshot includes live memory state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOptions {
+    /// When true, fail closed with `UnsupportedCapability` if live memory restore cannot be used.
+    #[serde(default)]
+    pub require_memory: bool,
+}
+
 /// Resolved host-side launch paths populated by `FleetEngine::create` right before
 /// invoking `VmDriver::start` (never persisted in SQLite or pooled in `WarmPool`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +66,8 @@ pub struct VmLaunchSpec {
     pub host_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_memory: Option<MemoryRestoreSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

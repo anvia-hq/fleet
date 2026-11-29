@@ -62,6 +62,9 @@ pub enum CoreError {
     #[error("driver error: {0}")]
     Driver(String),
 
+    #[error("unsupported capability: {0}")]
+    UnsupportedCapability(&'static str),
+
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtoError),
 }

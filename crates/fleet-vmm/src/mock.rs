@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, ExecChunkSink, ExecOutcome, PtyOutputEvent, PtyReader, PtySession, PtyWriter,
-    SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+    BackendAbiVersion, CoreError, ExecChunkSink, ExecOutcome, MemoryRestoreSpec, MemorySnapshotRef,
+    PtyOutputEvent, PtyReader, PtySession, PtyWriter, SandboxConfig, VmCapabilities, VmDriver,
+    VmHandle,
 };
 use fleet_proto::{
     ExecOutputChunk, ExecRequest, ExecResult, MAX_PTY_DIMENSION, OutputStream, PtyOpenRequest,
@@ -20,6 +21,7 @@ struct MockInstance {
     config: SandboxConfig,
     alive: bool,
     sync_count: u32,
+    restored_from: Option<MemoryRestoreSpec>,
 }
 
 /// Deterministic in-memory `VmDriver` for unit, engine, and CI tests without KVM/HVF.
@@ -27,6 +29,7 @@ pub struct MockVmDriver {
     instances: RwLock<HashMap<SandboxId, MockInstance>>,
     next_pid: AtomicU32,
     fail_next_start: AtomicBool,
+    live_memory_snapshots: bool,
     exec_handler: MockExecHandler,
 }
 
@@ -43,11 +46,23 @@ impl MockVmDriver {
     }
 
     #[must_use]
+    pub fn with_memory_snapshots() -> Self {
+        Self {
+            instances: RwLock::new(HashMap::new()),
+            next_pid: AtomicU32::new(10_000),
+            fail_next_start: AtomicBool::new(false),
+            live_memory_snapshots: true,
+            exec_handler: Arc::new(default_mock_exec),
+        }
+    }
+
+    #[must_use]
     pub fn with_exec_handler(exec_handler: MockExecHandler) -> Self {
         Self {
             instances: RwLock::new(HashMap::new()),
             next_pid: AtomicU32::new(10_000),
             fail_next_start: AtomicBool::new(false),
+            live_memory_snapshots: false,
             exec_handler,
         }
     }
@@ -70,6 +85,12 @@ impl MockVmDriver {
     pub async fn sync_count(&self, sandbox_id: &SandboxId) -> u32 {
         let guard = self.instances.read().await;
         guard.get(sandbox_id).map_or(0, |i| i.sync_count)
+    }
+
+    /// Returns the Tier 3 `MemoryRestoreSpec` used when starting `sandbox_id`, if any.
+    pub async fn restored_from(&self, sandbox_id: &SandboxId) -> Option<MemoryRestoreSpec> {
+        let guard = self.instances.read().await;
+        guard.get(sandbox_id).and_then(|i| i.restored_from.clone())
     }
 }
 
@@ -131,8 +152,19 @@ impl VmDriver for MockVmDriver {
     fn capabilities(&self) -> VmCapabilities {
         VmCapabilities {
             disk_snapshot: true,
-            live_memory_snapshot: false,
+            live_memory_snapshot: self.live_memory_snapshots,
             warm_pool: false,
+        }
+    }
+
+    fn backend_abi(&self) -> BackendAbiVersion {
+        BackendAbiVersion {
+            driver: self.name().to_string(),
+            abi: if self.live_memory_snapshots {
+                format!("mock-mem-v1+proto-v{}", fleet_proto::PROTOCOL_VERSION)
+            } else {
+                format!("proto-v{}", fleet_proto::PROTOCOL_VERSION)
+            },
         }
     }
 
@@ -140,6 +172,11 @@ impl VmDriver for MockVmDriver {
         if self.fail_next_start.swap(false, Ordering::SeqCst) {
             return Err(CoreError::Driver("injected mock start failure".into()));
         }
+
+        let restored_from = config
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec.restore_memory.clone());
 
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.instances.write().await;
@@ -149,6 +186,7 @@ impl VmDriver for MockVmDriver {
                 config: config.clone(),
                 alive: true,
                 sync_count: 0,
+                restored_from,
             },
         );
 
@@ -247,6 +285,57 @@ impl VmDriver for MockVmDriver {
         }
         instance.sync_count = instance.sync_count.saturating_add(1);
         Ok(())
+    }
+
+    async fn snapshot_memory(
+        &self,
+        handle: &VmHandle,
+        state_path: &str,
+        mem_path: &str,
+        disk_path: Option<&str>,
+    ) -> Result<MemorySnapshotRef, CoreError> {
+        if !self.live_memory_snapshots {
+            return Err(CoreError::UnsupportedCapability(
+                "mock driver was not configured with live memory snapshot support",
+            ));
+        }
+        let guard = self.instances.read().await;
+        let instance = guard
+            .get(&handle.sandbox_id)
+            .ok_or_else(|| CoreError::SandboxNotFound(handle.sandbox_id.clone()))?;
+        if !instance.alive {
+            return Err(CoreError::Driver(format!(
+                "mock sandbox '{}' is not running",
+                handle.sandbox_id
+            )));
+        }
+        let state_bytes = format!(
+            "mock-vmstate:id={}:vcpus={}:mem_mib={}",
+            handle.sandbox_id, instance.config.limits.vcpus, instance.config.limits.memory_mib
+        )
+        .into_bytes();
+        let mem_bytes = format!("mock-ram:id={}:pages=ok", handle.sandbox_id).into_bytes();
+        let disk_bytes = format!("mock-ext4:id={}", handle.sandbox_id).into_bytes();
+        drop(guard);
+
+        tokio::fs::write(state_path, &state_bytes)
+            .await
+            .map_err(|err| CoreError::Driver(format!("failed writing mock vmstate: {err}")))?;
+        tokio::fs::write(mem_path, &mem_bytes)
+            .await
+            .map_err(|err| CoreError::Driver(format!("failed writing mock mem file: {err}")))?;
+        let mut total = state_bytes.len() + mem_bytes.len();
+        if let Some(dp) = disk_path {
+            tokio::fs::write(dp, &disk_bytes).await.map_err(|err| {
+                CoreError::Driver(format!("failed writing mock disk file: {err}"))
+            })?;
+            total += disk_bytes.len();
+        }
+
+        Ok(MemorySnapshotRef {
+            digest: String::new(),
+            size_bytes: total as u64,
+        })
     }
 
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError> {

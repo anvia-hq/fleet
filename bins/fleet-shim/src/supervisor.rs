@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::proxy_bridge::{parse_loopback_proxy_target, spawn_host_proxy_bridge};
 
@@ -327,16 +327,36 @@ pub async fn start_libkrun_vm(
     ))
 }
 
-pub async fn connect_agent_session(vsock_socket: &Path) -> Result<UnixStream, ProtoError> {
-    let mut stream = timeout(VSOCK_CONNECT_TIMEOUT, UnixStream::connect(vsock_socket))
-        .await
-        .map_err(|_| {
-            ProtoError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out connecting to guest vsock socket",
-            ))
-        })?
-        .map_err(ProtoError::Io)?;
+#[derive(Debug, Clone)]
+pub enum GuestVsockTransport {
+    /// `libkrun` exposes one Unix socket per guest vsock port.
+    DirectUnix(PathBuf),
+    /// Firecracker multiplexes all guest vsock ports over one hybrid Unix socket (`CONNECT <port>\n`).
+    FirecrackerHybrid { uds_path: PathBuf, guest_port: u32 },
+}
+
+pub async fn connect_agent_session_over(
+    transport: &GuestVsockTransport,
+) -> Result<UnixStream, ProtoError> {
+    let mut stream = match transport {
+        GuestVsockTransport::DirectUnix(vsock_socket) => {
+            timeout(VSOCK_CONNECT_TIMEOUT, UnixStream::connect(vsock_socket))
+                .await
+                .map_err(|_| {
+                    ProtoError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out connecting to guest vsock socket",
+                    ))
+                })?
+                .map_err(ProtoError::Io)?
+        }
+        GuestVsockTransport::FirecrackerHybrid {
+            uds_path,
+            guest_port,
+        } => fleet_vmm::connect_firecracker_vsock(uds_path, *guest_port)
+            .await
+            .map_err(|err| ProtoError::Io(std::io::Error::other(err.to_string())))?,
+    };
 
     timeout(
         VSOCK_CONNECT_TIMEOUT,
@@ -387,8 +407,10 @@ pub async fn connect_agent_session(vsock_socket: &Path) -> Result<UnixStream, Pr
     }
 }
 
-async fn probe_guest_agent(vsock_socket: &Path) -> Result<(), ProtoError> {
-    let mut stream = connect_agent_session(vsock_socket).await?;
+pub(crate) async fn probe_guest_agent_over(
+    transport: &GuestVsockTransport,
+) -> Result<(), ProtoError> {
+    let mut stream = connect_agent_session_over(transport).await?;
     timeout(
         VSOCK_CONNECT_TIMEOUT,
         write_frame(&mut stream, &AgentRequest::Health),
@@ -419,8 +441,14 @@ async fn probe_guest_agent(vsock_socket: &Path) -> Result<(), ProtoError> {
     }
 }
 
-async fn request_guest_shutdown(vsock_socket: &Path) -> Result<(), ProtoError> {
-    let mut stream = connect_agent_session(vsock_socket).await?;
+async fn probe_guest_agent(vsock_socket: &Path) -> Result<(), ProtoError> {
+    probe_guest_agent_over(&GuestVsockTransport::DirectUnix(vsock_socket.to_path_buf())).await
+}
+
+pub(crate) async fn request_guest_shutdown_over(
+    transport: &GuestVsockTransport,
+) -> Result<(), ProtoError> {
+    let mut stream = connect_agent_session_over(transport).await?;
     let _ = timeout(
         Duration::from_millis(500),
         write_frame(&mut stream, &AgentRequest::Shutdown),
@@ -434,7 +462,11 @@ async fn request_guest_shutdown(vsock_socket: &Path) -> Result<(), ProtoError> {
     Ok(())
 }
 
-async fn drain_child_stderr_forever(
+async fn request_guest_shutdown(vsock_socket: &Path) -> Result<(), ProtoError> {
+    request_guest_shutdown_over(&GuestVsockTransport::DirectUnix(vsock_socket.to_path_buf())).await
+}
+
+pub(crate) async fn drain_child_stderr_forever(
     mut stderr: tokio::process::ChildStderr,
     ring: Arc<Mutex<Vec<u8>>>,
 ) {
@@ -455,7 +487,7 @@ async fn drain_child_stderr_forever(
     }
 }
 
-fn read_ring_snapshot(ring: &Arc<Mutex<Vec<u8>>>) -> String {
+pub(crate) fn read_ring_snapshot(ring: &Arc<Mutex<Vec<u8>>>) -> String {
     let Ok(guard) = ring.lock() else {
         return "<unavailable>".to_string();
     };
@@ -490,11 +522,14 @@ pub async fn prepare_socket_path(path: &Path) -> Result<(), Box<dyn std::error::
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Err(err) =
-                    tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await
-                {
-                    warn!(dir = %parent.display(), error = %err, "unable to enforce 0700 on shim socket parent dir");
-                }
+                tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .await
+                    .map_err(|err| {
+                        format!(
+                            "failed enforcing 0700 on shim socket parent dir '{}': {err}",
+                            parent.display()
+                        )
+                    })?;
             }
         }
     }

@@ -12,14 +12,16 @@ libkrun = []
 
 [dependencies]
 async-trait.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 fleet-core.workspace = true
 fleet-proto = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid.workspace = true
 
 [lints.rust]
 # Only the narrow `libkrun::ffi` adapter opts in via `#[allow(unsafe_code)]`.

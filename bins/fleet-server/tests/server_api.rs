@@ -679,6 +679,30 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     .await?;
     assert_eq!(del_in_use, StatusCode::CONFLICT);
 
+    // Live memory snapshot requested on non-memory-capable driver must return 501 Not Implemented.
+    let (mem_snap_501, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/sbx-life-1/snapshots",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "snap-mem-501", "include_memory": true })),
+    )
+    .await?;
+    assert_eq!(mem_snap_501, StatusCode::NOT_IMPLEMENTED);
+
+    // Fork with `require_memory: true` on a disk-only snapshot must return 400 Bad Request.
+    let (fork_req_mem_400, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/snapshots/snap-srv-1/fork",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "sbx-req-mem-fail", "require_memory": true })),
+    )
+    .await?;
+    assert_eq!(fork_req_mem_400, StatusCode::BAD_REQUEST);
+
     for id in ["sbx-life-fork", "sbx-life-1"] {
         let (rm_st, _, _) = send(
             &h.app,

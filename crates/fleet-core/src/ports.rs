@@ -7,8 +7,9 @@ use fleet_proto::{
 };
 
 use crate::{
-    CoreError, EgressPolicy, ExecOutcome, ImageSummary, NetworkAttachment, SandboxConfig,
-    SecretBinding, Snapshot, SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
+    BackendAbiVersion, CoreError, EgressPolicy, ExecOutcome, ImageSummary, MemoryRestoreSpec,
+    MemorySnapshotRef, NetworkAttachment, SandboxConfig, SecretBinding, Snapshot,
+    SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
 };
 
 /// Callback sink invoked synchronously as each output chunk arrives during `exec_stream`.
@@ -53,6 +54,14 @@ pub trait VmDriver: Send + Sync {
 
     fn capabilities(&self) -> VmCapabilities;
 
+    /// Reports the hypervisor driver and ABI version used to validate Tier 3 memory snapshot restores.
+    fn backend_abi(&self) -> BackendAbiVersion {
+        BackendAbiVersion {
+            driver: self.name().to_string(),
+            abi: format!("proto-v{}", fleet_proto::PROTOCOL_VERSION),
+        }
+    }
+
     async fn start(&self, config: &SandboxConfig) -> Result<VmHandle, CoreError>;
 
     async fn exec(&self, handle: &VmHandle, req: &ExecRequest) -> Result<ExecOutcome, CoreError>;
@@ -71,6 +80,21 @@ pub trait VmDriver: Send + Sync {
     ) -> Result<PtySession, CoreError>;
 
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError>;
+
+    /// Captures a live Tier 3 VM memory + vCPU state snapshot into host paths `(state_path, mem_path)`,
+    /// optionally capturing a point-in-time CoW block disk image into `disk_path` while paused.
+    /// Drivers without `capabilities().live_memory_snapshot` return `CoreError::UnsupportedCapability`.
+    async fn snapshot_memory(
+        &self,
+        _handle: &VmHandle,
+        _state_path: &str,
+        _mem_path: &str,
+        _disk_path: Option<&str>,
+    ) -> Result<MemorySnapshotRef, CoreError> {
+        Err(CoreError::UnsupportedCapability(
+            "active VMM driver does not support live memory-state snapshots",
+        ))
+    }
 
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError>;
 
@@ -109,6 +133,34 @@ pub trait StorageDriver: Send + Sync {
         &self,
         snapshot_id: &SnapshotId,
     ) -> Result<Option<String>, CoreError>;
+
+    /// Allocates private `0o700` staging file paths `(state_path, mem_path, disk_path)` for capturing
+    /// a point-in-time live memory + block disk snapshot before committing atomically.
+    async fn prepare_memory_snapshot_staging(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> Result<(String, String, String), CoreError>;
+
+    /// Atomically moves the staged memory snapshot directory into the committed snapshot directory,
+    /// enforces private `0o600`/`0o700` permissions, and computes the verified SHA-256 digest and size.
+    async fn commit_memory_snapshot(
+        &self,
+        snapshot_id: &SnapshotId,
+        state_path: &str,
+        mem_path: &str,
+    ) -> Result<MemorySnapshotRef, CoreError>;
+
+    /// Removes temporary memory snapshot staging files on capture failure.
+    async fn cleanup_memory_staging(&self, state_path: &str) -> Result<(), CoreError>;
+
+    /// Verifies a committed memory snapshot's SHA-256 digest and CoW-clones its RAM backing file
+    /// into `target_sandbox_id`'s isolated runtime directory so concurrent forks never share RAM writes.
+    async fn prepare_memory_restore(
+        &self,
+        snapshot_id: &SnapshotId,
+        target_sandbox_id: &SandboxId,
+        expected_digest: &str,
+    ) -> Result<Option<MemoryRestoreSpec>, CoreError>;
 
     async fn delete_snapshot(&self, snapshot_id: &SnapshotId) -> Result<(), CoreError>;
 

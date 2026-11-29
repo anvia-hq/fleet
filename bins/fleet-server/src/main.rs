@@ -18,6 +18,7 @@ use tracing::{info, warn};
 enum ServerDriver {
     Shim,
     Libkrun,
+    Firecracker,
     Mock,
 }
 
@@ -32,7 +33,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:7777", env = "FLEET_BIND")]
     bind: SocketAddr,
 
-    /// VMM driver backend (`shim` or `mock`).
+    /// VMM driver backend (`shim`, `libkrun`, `firecracker`, or `mock`).
     #[arg(long, value_enum, default_value_t = ServerDriver::Shim, env = "FLEET_DRIVER")]
     driver: ServerDriver,
 
@@ -40,13 +41,29 @@ struct Args {
     #[arg(long, env = "FLEET_HOME")]
     data_dir: Option<PathBuf>,
 
-    /// Path to `fleet-shim` binary (used when `--driver shim` or `--driver libkrun`).
+    /// Path to `fleet-shim` binary (used when `--driver shim`, `libkrun`, or `firecracker`).
     #[arg(long, env = "FLEET_SHIM_BIN")]
     shim_bin: Option<PathBuf>,
 
     /// Path to static Linux `fleet-agent` binary staged into guest rootfs (`--driver libkrun`).
     #[arg(long, env = "FLEET_AGENT_BIN")]
     agent_bin: Option<PathBuf>,
+
+    /// Path to Firecracker binary (`--driver firecracker`, defaults to `firecracker` in PATH).
+    #[arg(long, env = "FLEET_FIRECRACKER_BIN")]
+    firecracker_bin: Option<PathBuf>,
+
+    /// Path to uncompressed Linux kernel (`vmlinux`) for `--driver firecracker`.
+    #[arg(long, env = "FLEET_FIRECRACKER_KERNEL")]
+    firecracker_kernel: Option<PathBuf>,
+
+    /// Optional initrd image for `--driver firecracker`.
+    #[arg(long, env = "FLEET_FIRECRACKER_INITRD")]
+    firecracker_initrd: Option<PathBuf>,
+
+    /// Optional ext4 rootfs image for `--driver firecracker`.
+    #[arg(long, env = "FLEET_FIRECRACKER_ROOTFS")]
+    firecracker_rootfs: Option<PathBuf>,
 
     /// Runtime directory for per-VM shim Unix sockets.
     #[arg(long, env = "FLEET_RUN_DIR")]
@@ -114,6 +131,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(agent) = resolve_agent_binary(args.agent_bin) {
                 cfg = cfg.with_agent_binary(agent);
             }
+            Arc::new(ShimVmDriver::new(cfg))
+        }
+        ServerDriver::Firecracker => {
+            let binary = resolve_shim_binary(args.shim_bin)?;
+            let run_dir = args.run_dir.unwrap_or_else(default_run_dir);
+            let cfg = ShimDriverConfig::new(binary, run_dir, "firecracker").with_firecracker(
+                args.firecracker_bin,
+                args.firecracker_kernel,
+                args.firecracker_initrd,
+                args.firecracker_rootfs,
+            );
             Arc::new(ShimVmDriver::new(cfg))
         }
     };

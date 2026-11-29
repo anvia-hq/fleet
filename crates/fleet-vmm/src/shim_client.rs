@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, ExecChunkSink, ExecOutcome, PtyOutputEvent, PtyReader, PtySession, PtyWriter,
-    SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+    BackendAbiVersion, CoreError, ExecChunkSink, ExecOutcome, MemorySnapshotRef, PtyOutputEvent,
+    PtyReader, PtySession, PtyWriter, SandboxConfig, VmCapabilities, VmDriver, VmHandle,
 };
 use fleet_proto::codec::{FrameReader, read_frame, write_frame};
 use fleet_proto::{
@@ -24,6 +24,7 @@ use tracing::debug;
 const SHIM_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const LIBKRUN_SHIM_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SHIM_STOP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const SHIM_MEMORY_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const GUEST_PROXY_URL: &str = "http://127.0.0.1:18080";
 const GUEST_CA_CERT_PATH: &str = "/etc/fleet/ca.pem";
 const SHIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -227,6 +228,41 @@ impl ShimClient {
         .map_err(|_| CoreError::Driver("timed out waiting for shim sync_fs".into()))?
     }
 
+    pub async fn snapshot_memory(
+        &self,
+        state_path: &str,
+        mem_path: &str,
+        disk_path: Option<&str>,
+    ) -> Result<MemorySnapshotRef, CoreError> {
+        timeout(SHIM_MEMORY_SNAPSHOT_TIMEOUT, async {
+            let mut stream = self.connect().await?;
+            write_frame(
+                &mut stream,
+                &ShimRequest::MemorySnapshot {
+                    state_path: state_path.to_string(),
+                    mem_path: mem_path.to_string(),
+                    disk_path: disk_path.map(ToString::to_string),
+                },
+            )
+            .await?;
+            match read_frame::<_, ShimResponse>(&mut stream).await? {
+                Some(ShimResponse::MemorySnapshotOk {
+                    state_bytes,
+                    mem_bytes,
+                }) => Ok(MemorySnapshotRef {
+                    digest: String::new(),
+                    size_bytes: state_bytes.saturating_add(mem_bytes),
+                }),
+                Some(ShimResponse::Error { message, .. }) => Err(CoreError::Driver(message)),
+                other => Err(CoreError::Driver(format!(
+                    "unexpected shim memory_snapshot response: {other:?}"
+                ))),
+            }
+        })
+        .await
+        .map_err(|_| CoreError::Driver("timed out waiting for shim memory snapshot".into()))?
+    }
+
     pub async fn stop(&self) -> Result<(), CoreError> {
         timeout(SHIM_STOP_RPC_TIMEOUT, async {
             let mut stream = self.connect().await?;
@@ -332,6 +368,14 @@ pub struct ShimDriverConfig {
     pub backend: String,
     /// Optional static Linux `fleet-agent` binary staged into `<rootfs>/sbin/fleet-agent` for `libkrun`.
     pub agent_binary: Option<PathBuf>,
+    /// Optional Firecracker VMM executable path (`--driver firecracker`, defaults to `firecracker`).
+    pub firecracker_binary: Option<PathBuf>,
+    /// Uncompressed Linux kernel (`vmlinux`) for `--driver firecracker`.
+    pub firecracker_kernel: Option<PathBuf>,
+    /// Optional initrd image for `--driver firecracker`.
+    pub firecracker_initrd: Option<PathBuf>,
+    /// Optional ext4 rootfs image override for `--driver firecracker` (when rootfs_path is a directory).
+    pub firecracker_rootfs_image: Option<PathBuf>,
 }
 
 impl ShimDriverConfig {
@@ -346,12 +390,31 @@ impl ShimDriverConfig {
             run_dir: run_dir.into(),
             backend: backend.into(),
             agent_binary: None,
+            firecracker_binary: None,
+            firecracker_kernel: None,
+            firecracker_initrd: None,
+            firecracker_rootfs_image: None,
         }
     }
 
     #[must_use]
     pub fn with_agent_binary(mut self, agent_binary: impl Into<PathBuf>) -> Self {
         self.agent_binary = Some(agent_binary.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_firecracker(
+        mut self,
+        firecracker_binary: Option<PathBuf>,
+        kernel: Option<PathBuf>,
+        initrd: Option<PathBuf>,
+        rootfs_image: Option<PathBuf>,
+    ) -> Self {
+        self.firecracker_binary = firecracker_binary;
+        self.firecracker_kernel = kernel;
+        self.firecracker_initrd = initrd;
+        self.firecracker_rootfs_image = rootfs_image;
         self
     }
 }
@@ -682,8 +745,20 @@ impl VmDriver for ShimVmDriver {
     fn capabilities(&self) -> VmCapabilities {
         VmCapabilities {
             disk_snapshot: true,
-            live_memory_snapshot: false,
+            live_memory_snapshot: self.config.backend == "firecracker",
             warm_pool: false,
+        }
+    }
+
+    fn backend_abi(&self) -> BackendAbiVersion {
+        let abi = if self.config.backend == "firecracker" {
+            crate::firecracker::FIRECRACKER_ABI_VERSION.to_string()
+        } else {
+            format!("proto-v{}", fleet_proto::PROTOCOL_VERSION)
+        };
+        BackendAbiVersion {
+            driver: format!("shim:{}", self.config.backend),
+            abi,
         }
     }
 
@@ -704,6 +779,7 @@ impl VmDriver for ShimVmDriver {
 
         let mut guest_env = config.env.clone();
         let is_libkrun = self.config.backend == "libkrun";
+        let is_firecracker = self.config.backend == "firecracker";
 
         let mut cmd = Command::new(&self.config.shim_binary);
         // Strip inherited host environment so raw host secrets NEVER leak into `fleet-shim`
@@ -794,6 +870,82 @@ impl VmDriver for ShimVmDriver {
                     cmd.arg("--workspace-ro");
                 }
             }
+        } else if is_firecracker {
+            let fc_bin = self
+                .config
+                .firecracker_binary
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("firecracker"));
+            cmd.arg("--firecracker-bin").arg(&fc_bin);
+
+            if let Some(launch) = &config.launch_spec {
+                if let Some(ca_host_path) = &launch.ca_cert_path {
+                    cmd.arg("--ca-cert").arg(ca_host_path);
+                    for var in [
+                        "SSL_CERT_FILE",
+                        "NODE_EXTRA_CA_CERTS",
+                        "CARGO_HTTP_CAINFO",
+                        "REQUESTS_CA_BUNDLE",
+                        "CURL_CA_BUNDLE",
+                    ] {
+                        guest_env.insert(var.into(), GUEST_CA_CERT_PATH.into());
+                    }
+                }
+                if let Some(proxy_addr) = &launch.host_proxy_addr {
+                    cmd.arg("--proxy-target").arg(proxy_addr);
+                    for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+                        guest_env.insert(var.into(), GUEST_PROXY_URL.into());
+                    }
+                }
+                if let Some(restore) = &launch.restore_memory {
+                    cmd.arg("--restore-state")
+                        .arg(&restore.state_path)
+                        .arg("--restore-mem")
+                        .arg(&restore.mem_path);
+                    if let Some(restore_disk) = &restore.rootfs_image_path {
+                        cmd.arg("--restore-rootfs").arg(restore_disk);
+                    }
+                } else {
+                    let kernel = self.config.firecracker_kernel.as_ref().ok_or_else(|| {
+                        CoreError::Driver(
+                            "firecracker backend requires --kernel / FLEET_FIRECRACKER_KERNEL for cold boot".into(),
+                        )
+                    })?;
+                    cmd.arg("--kernel").arg(kernel);
+                    if let Some(initrd) = &self.config.firecracker_initrd {
+                        cmd.arg("--initrd").arg(initrd);
+                    }
+                    let rootfs_img = self
+                        .config
+                        .firecracker_rootfs_image
+                        .clone()
+                        .or_else(|| launch.rootfs_path.as_ref().map(PathBuf::from))
+                        .ok_or_else(|| {
+                            CoreError::Driver(
+                                "firecracker backend requires an ext4 rootfs image (--firecracker-rootfs / launch_spec.rootfs_path)".into(),
+                            )
+                        })?;
+                    cmd.arg("--rootfs").arg(&rootfs_img);
+                }
+            } else {
+                let kernel = self.config.firecracker_kernel.as_ref().ok_or_else(|| {
+                    CoreError::Driver(
+                        "firecracker backend requires --kernel / FLEET_FIRECRACKER_KERNEL".into(),
+                    )
+                })?;
+                let rootfs_img = self.config.firecracker_rootfs_image.as_ref().ok_or_else(|| {
+                    CoreError::Driver(
+                        "firecracker backend requires --firecracker-rootfs / FLEET_FIRECRACKER_ROOTFS".into(),
+                    )
+                })?;
+                cmd.arg("--kernel")
+                    .arg(kernel)
+                    .arg("--rootfs")
+                    .arg(rootfs_img);
+                if let Some(initrd) = &self.config.firecracker_initrd {
+                    cmd.arg("--initrd").arg(initrd);
+                }
+            }
         }
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -827,7 +979,7 @@ impl VmDriver for ShimVmDriver {
         })?;
 
         let client = ShimClient::new(&socket_path);
-        let ready_timeout = if is_libkrun {
+        let ready_timeout = if is_libkrun || is_firecracker {
             LIBKRUN_SHIM_READY_TIMEOUT
         } else {
             SHIM_READY_TIMEOUT
@@ -903,6 +1055,24 @@ impl VmDriver for ShimVmDriver {
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError> {
         let client = client_from_handle(handle)?;
         client.sync_fs().await
+    }
+
+    async fn snapshot_memory(
+        &self,
+        handle: &VmHandle,
+        state_path: &str,
+        mem_path: &str,
+        disk_path: Option<&str>,
+    ) -> Result<MemorySnapshotRef, CoreError> {
+        if self.config.backend != "firecracker" {
+            return Err(CoreError::UnsupportedCapability(
+                "live memory-state snapshots require the firecracker VMM backend",
+            ));
+        }
+        let client = client_from_handle(handle)?;
+        client
+            .snapshot_memory(state_path, mem_path, disk_path)
+            .await
     }
 
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError> {

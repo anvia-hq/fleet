@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use fleet_core::{
-    BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ImageSummary,
-    NetworkAttachment, NetworkDriver, PtySession, SandboxConfig, SandboxRecord, SandboxSource,
-    SandboxState, Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec,
-    WorkspaceDiff, WorkspaceMountMode,
+    BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ForkOptions,
+    ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, SandboxConfig,
+    SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore,
+    StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -116,12 +116,24 @@ impl FleetEngine {
         self.driver.capabilities()
     }
 
+    pub fn driver_backend_abi(&self) -> BackendAbiVersion {
+        self.driver.backend_abi()
+    }
+
     pub async fn pull_image(&self, reference: &str) -> Result<ImageSummary, CoreError> {
         let storage = self.require_storage()?;
         storage.pull_image(reference).await
     }
 
     pub async fn create(&self, config: SandboxConfig) -> Result<SandboxRecord, CoreError> {
+        self.create_internal(config, None).await
+    }
+
+    async fn create_internal(
+        &self,
+        config: SandboxConfig,
+        memory_restore_source: Option<(SnapshotId, String)>,
+    ) -> Result<SandboxRecord, CoreError> {
         config.validate()?;
         let now = self.clock.now_ms();
         let parent_snapshot = match &config.source {
@@ -206,6 +218,33 @@ impl FleetEngine {
             ));
         }
 
+        let mut restore_memory: Option<MemoryRestoreSpec> = None;
+        if let Some((snap_id, expected_digest)) = memory_restore_source {
+            let Some(storage) = &self.storage else {
+                self.mark_create_failed(&mut entry).await;
+                return Err(CoreError::Storage(
+                    "memory restore requires a configured StorageDriver".into(),
+                ));
+            };
+            match storage
+                .prepare_memory_restore(&snap_id, &config.id, &expected_digest)
+                .await
+            {
+                Ok(Some(spec)) => restore_memory = Some(spec),
+                Ok(None) => {
+                    self.mark_create_failed(&mut entry).await;
+                    return Err(CoreError::Storage(format!(
+                        "memory snapshot '{}' files are missing on disk",
+                        snap_id
+                    )));
+                }
+                Err(err) => {
+                    self.mark_create_failed(&mut entry).await;
+                    return Err(err);
+                }
+            }
+        }
+
         let (ws_path, ws_ro) = match config.workspace_mount {
             WorkspaceMountMode::CowFork => (entry.record.workspace_fork_path.clone(), false),
             WorkspaceMountMode::ReadOnly => (config.workspace_path.clone(), true),
@@ -223,6 +262,7 @@ impl FleetEngine {
             workspace_read_only: ws_ro,
             host_proxy_addr,
             ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
+            restore_memory,
         });
 
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
@@ -434,11 +474,38 @@ impl FleetEngine {
         snapshot_id: SnapshotId,
         owner: Option<&OwnerId>,
     ) -> Result<Snapshot, CoreError> {
+        self.snapshot_with_options(sandbox_id, snapshot_id, owner, SnapshotOptions::default())
+            .await
+    }
+
+    /// Captures either a Tier 1 CoW disk snapshot or a Tier 3 live memory-state + disk snapshot
+    /// (`options.include_memory = true`, capability-gated by `VmDriver::capabilities().live_memory_snapshot`).
+    pub async fn snapshot_with_options(
+        &self,
+        sandbox_id: &SandboxId,
+        snapshot_id: SnapshotId,
+        owner: Option<&OwnerId>,
+        options: SnapshotOptions,
+    ) -> Result<Snapshot, CoreError> {
         let storage = self.require_storage()?;
+        if options.include_memory && !self.driver.capabilities().live_memory_snapshot {
+            return Err(CoreError::UnsupportedCapability(
+                "active VMM driver does not support live memory-state snapshots",
+            ));
+        }
+
         let entry = self.load_owned(sandbox_id, owner).await?;
 
         if self.snapshots.get_snapshot(&snapshot_id).await?.is_some() {
             return Err(CoreError::SnapshotAlreadyExists(snapshot_id));
+        }
+
+        if options.include_memory && entry.record.state != SandboxState::Running {
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: sandbox_id.clone(),
+                state: entry.record.state,
+                expected: "running (required for live memory snapshot)",
+            });
         }
 
         let was_running = match entry.record.state {
@@ -478,7 +545,55 @@ impl FleetEngine {
                     self.driver.sync_fs(handle).await?;
                 }
             }
-            let disk_outcome = storage.snapshot_disk(sandbox_id, &snapshot_id).await?;
+
+            let staged_memory = if options.include_memory {
+                let handle = entry.handle.as_ref().ok_or_else(|| {
+                    CoreError::Driver(format!(
+                        "running sandbox '{sandbox_id}' is missing a VM handle"
+                    ))
+                })?;
+                let (state_stage, mem_stage, disk_stage) = storage
+                    .prepare_memory_snapshot_staging(&snapshot_id)
+                    .await?;
+                if let Err(err) = self
+                    .driver
+                    .snapshot_memory(handle, &state_stage, &mem_stage, Some(&disk_stage))
+                    .await
+                {
+                    let _ = storage.cleanup_memory_staging(&state_stage).await;
+                    return Err(err);
+                }
+                Some((state_stage, mem_stage))
+            } else {
+                None
+            };
+
+            let disk_outcome = match storage.snapshot_disk(sandbox_id, &snapshot_id).await {
+                Ok(out) => out,
+                Err(err) => {
+                    if let Some((state_stage, _)) = &staged_memory {
+                        let _ = storage.cleanup_memory_staging(state_stage).await;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let memory_ref = if let Some((state_stage, mem_stage)) = staged_memory {
+                match storage
+                    .commit_memory_snapshot(&snapshot_id, &state_stage, &mem_stage)
+                    .await
+                {
+                    Ok(mem_ref) => Some(mem_ref),
+                    Err(err) => {
+                        let _ = storage.cleanup_memory_staging(&state_stage).await;
+                        let _ = storage.delete_snapshot(&snapshot_id).await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
             let snapshot = Snapshot {
                 id: snapshot_id.clone(),
                 workspace_id: entry.record.workspace_id.clone(),
@@ -486,11 +601,8 @@ impl FleetEngine {
                 parent: entry.record.parent_snapshot.clone(),
                 disk: disk_outcome.rootfs,
                 workspace_disk: disk_outcome.workspace,
-                memory: None,
-                backend_abi: BackendAbiVersion {
-                    driver: entry.record.driver.clone(),
-                    abi: format!("proto-v{}", fleet_proto::PROTOCOL_VERSION),
-                },
+                memory: memory_ref,
+                backend_abi: self.driver.backend_abi(),
                 created_at_ms: self.clock.now_ms(),
             };
             if let Err(err) = self.snapshots.insert_snapshot(snapshot.clone()).await {
@@ -515,17 +627,34 @@ impl FleetEngine {
         }
 
         if let Ok(ref snap) = result {
-            info!(sandbox_id = %sandbox_id, snapshot_id = %snap.id, "snapshot created");
+            info!(
+                sandbox_id = %sandbox_id,
+                snapshot_id = %snap.id,
+                include_memory = snap.memory.is_some(),
+                "snapshot created"
+            );
         }
         result
     }
 
-    /// Forks a new sandbox from an existing immutable snapshot via CoW cloning.
+    /// Forks a new sandbox from an existing immutable snapshot via CoW cloning
+    /// (and Tier 3 live memory restore when the snapshot includes memory and the active VMM ABI matches).
     pub async fn fork(
         &self,
         snapshot_id: &SnapshotId,
         owner: Option<&OwnerId>,
+        config: SandboxConfig,
+    ) -> Result<SandboxRecord, CoreError> {
+        self.fork_with_options(snapshot_id, owner, config, ForkOptions::default())
+            .await
+    }
+
+    pub async fn fork_with_options(
+        &self,
+        snapshot_id: &SnapshotId,
+        owner: Option<&OwnerId>,
         mut config: SandboxConfig,
+        options: ForkOptions,
     ) -> Result<SandboxRecord, CoreError> {
         let snap = self
             .snapshots
@@ -546,6 +675,32 @@ impl FleetEngine {
                 ));
             }
         }
+
+        let memory_restore_source = if let Some(mem_ref) = &snap.memory {
+            let driver_abi = self.driver.backend_abi();
+            if self.driver.capabilities().live_memory_snapshot && driver_abi == snap.backend_abi {
+                Some((snapshot_id.clone(), mem_ref.digest.clone()))
+            } else if options.require_memory {
+                return Err(CoreError::UnsupportedCapability(
+                    "active VMM driver or ABI cannot restore this live memory snapshot",
+                ));
+            } else {
+                warn!(
+                    snapshot_id = %snapshot_id,
+                    snapshot_abi = ?snap.backend_abi,
+                    driver_abi = ?driver_abi,
+                    "falling back to Tier 1 CoW disk boot because driver/ABI cannot restore live memory"
+                );
+                None
+            }
+        } else if options.require_memory {
+            return Err(CoreError::InvalidConfig(
+                "snapshot does not include live memory state",
+            ));
+        } else {
+            None
+        };
+
         config.source = SandboxSource::Snapshot {
             snapshot_id: snapshot_id.clone(),
         };
@@ -557,7 +712,7 @@ impl FleetEngine {
                 config.workspace_path = storage.snapshot_workspace_path(snapshot_id).await?;
             }
         }
-        self.create(config).await
+        self.create_internal(config, memory_restore_source).await
     }
 
     pub async fn get_snapshot(
@@ -1021,13 +1176,18 @@ async fn unlink_stale_socket(path: Option<&str>) {
     if let Some(sock) = path {
         let sock_path = std::path::Path::new(sock);
         let _ = tokio::fs::remove_file(sock_path).await;
-        // Also remove any sibling libkrun vsock/proxy/log files left behind on a crash.
-        for ext in ["vs", "px", "log"] {
+        // Also remove any sibling libkrun/firecracker API/vsock/proxy/log files and per-VM `.d` workdir left behind on a crash.
+        for ext in ["fc", "vs", "px", "log"] {
             let mut sibling = sock_path.to_path_buf();
             sibling.set_extension(ext);
             if sibling != sock_path {
                 let _ = tokio::fs::remove_file(sibling).await;
             }
+        }
+        let mut workdir = sock_path.to_path_buf();
+        workdir.set_extension("d");
+        if workdir != sock_path {
+            let _ = tokio::fs::remove_dir_all(workdir).await;
         }
     }
 }
@@ -1706,6 +1866,158 @@ mod tests {
             Err(CoreError::InvalidConfig(_))
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tier3_live_memory_snapshot_persists_cow_forks_and_gates_abi_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-tier3-mem-{}", uuid::Uuid::new_v4())));
+        let db_path = tmp.0.join("state.db");
+        let store_dir = tmp.0.join("store");
+        let ws_dir = tmp.0.join("ws");
+        std::fs::create_dir_all(&ws_dir)?;
+        std::fs::write(ws_dir.join("app.txt"), b"v1")?;
+
+        let mem_driver = Arc::new(MockVmDriver::with_memory_snapshots());
+        let storage = Arc::new(LocalStorageDriver::open(&store_dir)?);
+        let store = Arc::new(SqliteSandboxStore::open(&db_path)?);
+        let engine = FleetEngine::with_storage(
+            mem_driver.clone(),
+            store.clone(),
+            storage.clone(),
+            Arc::new(SystemClock),
+        );
+
+        let owner = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_mem_base", "alice")?;
+        cfg.workspace_path = Some(ws_dir.to_string_lossy().into_owned());
+        let base = engine.create(cfg).await?;
+
+        // Capture Tier 3 disk + live memory snapshot.
+        let snap_id = SnapshotId::new("snap_tier3_1")?;
+        let snap = engine
+            .snapshot_with_options(
+                &base.id,
+                snap_id.clone(),
+                Some(&owner),
+                SnapshotOptions {
+                    include_memory: true,
+                },
+            )
+            .await?;
+        let mem_ref = snap
+            .memory
+            .as_ref()
+            .ok_or("expected MemorySnapshotRef in Tier 3 snapshot")?;
+        assert!(mem_ref.digest.starts_with("sha256:"));
+        assert!(mem_ref.size_bytes > 0);
+        assert_eq!(snap.backend_abi, mem_driver.backend_abi());
+
+        // Reload snapshot from SQLite WAL to verify persistence of memory metadata + ABI.
+        let reloaded = engine.get_snapshot(&snap_id, Some(&owner)).await?;
+        assert_eq!(reloaded.memory, snap.memory);
+        assert_eq!(reloaded.backend_abi, snap.backend_abi);
+
+        // Two concurrent forks on matching driver/ABI get independent CoW-cloned mem files.
+        let f1 = engine
+            .fork_with_options(
+                &snap_id,
+                Some(&owner),
+                test_config("sbx_mem_fork_1", "alice")?,
+                ForkOptions {
+                    require_memory: true,
+                },
+            )
+            .await?;
+        let f2 = engine
+            .fork_with_options(
+                &snap_id,
+                Some(&owner),
+                test_config("sbx_mem_fork_2", "alice")?,
+                ForkOptions {
+                    require_memory: true,
+                },
+            )
+            .await?;
+        let r1 = mem_driver
+            .restored_from(&f1.id)
+            .await
+            .ok_or("fork 1 missing MemoryRestoreSpec")?;
+        let r2 = mem_driver
+            .restored_from(&f2.id)
+            .await
+            .ok_or("fork 2 missing MemoryRestoreSpec")?;
+        assert_eq!(r1.digest, mem_ref.digest);
+        assert_eq!(r2.digest, mem_ref.digest);
+        assert_ne!(r1.mem_path, r2.mem_path);
+
+        // Stopped sandbox cannot take a live memory snapshot.
+        engine.stop(&base.id, Some(&owner)).await?;
+        assert!(matches!(
+            engine
+                .snapshot_with_options(
+                    &base.id,
+                    SnapshotId::new("snap_stopped_mem")?,
+                    Some(&owner),
+                    SnapshotOptions {
+                        include_memory: true,
+                    },
+                )
+                .await,
+            Err(CoreError::UnexpectedState { .. })
+        ));
+
+        // On a driver without `live_memory_snapshot` (e.g., libkrun/default mock):
+        let disk_only_driver = Arc::new(MockVmDriver::new());
+        let disk_engine = FleetEngine::with_storage(
+            disk_only_driver.clone(),
+            store,
+            storage,
+            Arc::new(SystemClock),
+        );
+        // 1. `include_memory: true` fails closed with UnsupportedCapability.
+        assert!(matches!(
+            disk_engine
+                .snapshot_with_options(
+                    &f1.id,
+                    SnapshotId::new("snap_unsupported_mem")?,
+                    Some(&owner),
+                    SnapshotOptions {
+                        include_memory: true,
+                    },
+                )
+                .await,
+            Err(CoreError::UnsupportedCapability(_))
+        ));
+        // 2. `fork(require_memory: true)` fails closed with UnsupportedCapability.
+        assert!(matches!(
+            disk_engine
+                .fork_with_options(
+                    &snap_id,
+                    Some(&owner),
+                    test_config("sbx_mem_strict_fail", "alice")?,
+                    ForkOptions {
+                        require_memory: true,
+                    },
+                )
+                .await,
+            Err(CoreError::UnsupportedCapability(_))
+        ));
+        // 3. `fork(require_memory: false)` falls back gracefully to Tier 1 CoW disk boot.
+        let fallback = disk_engine
+            .fork_with_options(
+                &snap_id,
+                Some(&owner),
+                test_config("sbx_mem_fallback", "alice")?,
+                ForkOptions {
+                    require_memory: false,
+                },
+            )
+            .await?;
+        assert_eq!(fallback.state, SandboxState::Running);
+        assert!(disk_only_driver.restored_from(&fallback.id).await.is_none());
         Ok(())
     }
 }

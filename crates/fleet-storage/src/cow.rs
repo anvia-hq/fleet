@@ -59,6 +59,82 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<(), CoreError> {
     copy_dir_recursive(&canonical_src, &canonical_src, dst)
 }
 
+/// Clones a single regular file using OS-native copy-on-write when available:
+/// - macOS APFS: `clonefile(2)` (~1ms, zero initial extra disk space)
+/// - Linux (Btrfs/XFS/etc.): `ioctl(FICLONE)` reflink with regular `fs::copy` fallback
+pub fn clone_file(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(src).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed inspecting source file '{}': {err}",
+            src.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Storage(format!(
+            "source '{}' must be a regular non-symlink file",
+            src.display()
+        )));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed creating parent directory '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+        fs::remove_file(dst).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed removing pre-existing clone target '{}': {err}",
+                dst.display()
+            ))
+        })?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match macos_ffi::clone_path(src, dst) {
+            Ok(()) => {
+                debug!(src = %src.display(), dst = %dst.display(), "cloned file via APFS clonefile");
+                return Ok(());
+            }
+            Err(err) if is_cow_unsupported(&err) => {
+                debug!(
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    error = %err,
+                    "APFS clonefile unavailable for file; falling back to copy"
+                );
+            }
+            Err(err) => {
+                return Err(CoreError::Storage(format!(
+                    "clonefile '{}' -> '{}' failed: {err}",
+                    src.display(),
+                    dst.display()
+                )));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if linux_ffi::reflink_file(src, dst).is_ok() {
+            debug!(src = %src.display(), dst = %dst.display(), "cloned file via Linux FICLONE");
+            return Ok(());
+        }
+    }
+
+    fs::copy(src, dst).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed copying '{}' -> '{}': {err}",
+            src.display(),
+            dst.display()
+        ))
+    })?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn is_cow_unsupported(err: &std::io::Error) -> bool {
     matches!(
@@ -166,6 +242,50 @@ mod macos_ffi {
         })?;
         CString::new(raw)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux_ffi {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    #[cfg(target_env = "musl")]
+    type IoctlRequest = std::ffi::c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlRequest = std::ffi::c_ulong;
+
+    /// Linux `FICLONE` ioctl request (`_IOW(0x94, 9, int)`).
+    const FICLONE: IoctlRequest = 0x4004_9409 as IoctlRequest;
+
+    unsafe extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: IoctlRequest, ...) -> std::ffi::c_int;
+    }
+
+    pub(super) fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
+        let src_file = File::open(src)?;
+        let dst_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dst)?;
+        // SAFETY: Both descriptors are valid open files owned here. Both glibc and musl `ioctl`
+        // read the variadic 3rd argument as a pointer-sized word (`void *` / `c_ulong`), so
+        // widen `src_fd` to `c_ulong` to match the variadic ABI without UB on 64-bit targets.
+        let src_arg = src_file.as_raw_fd() as std::ffi::c_ulong;
+        let rc = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_arg) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            Err(err)
+        }
     }
 }
 

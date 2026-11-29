@@ -1590,11 +1590,13 @@ name = "fleet-vmm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "serde",
  "serde_json",
  "fleet-core",
  "fleet-proto",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

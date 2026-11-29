@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fleet_core::{
-    CoreError, DiffKind, EgressPolicy, PtyOutputEvent, ResourceLimits, SandboxConfig,
-    SandboxSource, VmDriver, WorkspaceMountMode,
+    BackendAbiVersion, CoreError, DiffKind, EgressPolicy, ForkOptions, PtyOutputEvent,
+    ResourceLimits, SandboxConfig, SandboxSource, SnapshotOptions, VmDriver, WorkspaceMountMode,
 };
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_net::{HostNetworkDriver, SecretVault};
@@ -25,6 +25,7 @@ use serde::Serialize;
 enum CliDriver {
     Shim,
     Libkrun,
+    Firecracker,
     Mock,
 }
 
@@ -72,6 +73,22 @@ struct Cli {
     #[arg(long, global = true, env = "FLEET_AGENT_BIN")]
     agent_bin: Option<PathBuf>,
 
+    /// Path to Firecracker binary (`--driver firecracker`, defaults to `firecracker` in PATH).
+    #[arg(long, global = true, env = "FLEET_FIRECRACKER_BIN")]
+    firecracker_bin: Option<PathBuf>,
+
+    /// Path to uncompressed Linux kernel (`vmlinux`) for `--driver firecracker`.
+    #[arg(long, global = true, env = "FLEET_FIRECRACKER_KERNEL")]
+    firecracker_kernel: Option<PathBuf>,
+
+    /// Optional initrd image for `--driver firecracker`.
+    #[arg(long, global = true, env = "FLEET_FIRECRACKER_INITRD")]
+    firecracker_initrd: Option<PathBuf>,
+
+    /// Optional ext4 rootfs image for `--driver firecracker`.
+    #[arg(long, global = true, env = "FLEET_FIRECRACKER_ROOTFS")]
+    firecracker_rootfs: Option<PathBuf>,
+
     /// Runtime directory for per-VM shim Unix control sockets.
     #[arg(long, global = true, env = "FLEET_RUN_DIR")]
     run_dir: Option<PathBuf>,
@@ -118,6 +135,10 @@ enum Command {
 
         #[arg(long)]
         idle_timeout_ms: Option<u64>,
+
+        /// Fail closed if the snapshot's Tier 3 live memory state cannot be restored on this driver/ABI.
+        #[arg(long)]
+        require_memory: bool,
     },
 
     /// Read, write, or list files inside a sandbox's isolated CoW workspace.
@@ -328,7 +349,7 @@ enum ImageCommand {
 
 #[derive(Debug, Subcommand)]
 enum SnapshotCommand {
-    /// Capture an instant CoW disk snapshot of a sandbox.
+    /// Capture an instant CoW disk snapshot (or Tier 3 live memory-state snapshot with `--include-memory`).
     Create {
         sandbox_id: SandboxId,
 
@@ -337,6 +358,10 @@ enum SnapshotCommand {
 
         #[arg(long)]
         owner: Option<OwnerId>,
+
+        /// Also capture live vCPU/RAM memory state (requires a memory-snapshot-capable VMM such as Firecracker).
+        #[arg(long)]
+        include_memory: bool,
     },
 
     /// List snapshots (defaults to current owner unless `--all` is passed).
@@ -403,6 +428,7 @@ enum FsCommand {
 struct InfoOutput {
     version: &'static str,
     driver: &'static str,
+    backend_abi: BackendAbiVersion,
     data_dir: String,
     capabilities: fleet_core::VmCapabilities,
 }
@@ -486,12 +512,26 @@ async fn main() -> ExitCode {
 async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
+    let fc_opts = FirecrackerCliOpts {
+        bin: cli.firecracker_bin,
+        kernel: cli.firecracker_kernel,
+        initrd: cli.firecracker_initrd,
+        rootfs: cli.firecracker_rootfs,
+    };
+
     // Handle read-only `info` without creating `data_dir`, `state.db`, or store directories.
     if matches!(cli.command, Command::Info) {
-        let vm_driver = build_vm_driver(cli.driver, cli.shim_bin, cli.agent_bin, cli.run_dir)?;
+        let vm_driver = build_vm_driver(
+            cli.driver,
+            cli.shim_bin,
+            cli.agent_bin,
+            cli.run_dir,
+            fc_opts,
+        )?;
         let info = InfoOutput {
             version: env!("CARGO_PKG_VERSION"),
             driver: vm_driver.name(),
+            backend_abi: vm_driver.backend_abi(),
             data_dir: data_dir.to_string_lossy().into_owned(),
             capabilities: vm_driver.capabilities(),
         };
@@ -499,8 +539,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string(&info)?);
         } else {
             println!(
-                "fleet {} (driver: {}, data_dir: {})",
-                info.version, info.driver, info.data_dir
+                "fleet {} (driver: {}, abi: {}, data_dir: {})",
+                info.version, info.driver, info.backend_abi.abi, info.data_dir
             );
             println!(
                 "capabilities: disk_snapshot={} live_memory_snapshot={} warm_pool={}",
@@ -519,6 +559,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         cli.shim_bin,
         cli.agent_bin,
         cli.run_dir,
+        fc_opts,
         vault.clone(),
     )?;
 
@@ -543,6 +584,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 sandbox_id,
                 id,
                 owner,
+                include_memory,
             } => {
                 let owner = resolve_owner(owner)?;
                 let snapshot_id = match id {
@@ -550,13 +592,22 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     None => generate_snapshot_id()?,
                 };
                 let snap = engine
-                    .snapshot(&sandbox_id, snapshot_id, Some(&owner))
+                    .snapshot_with_options(
+                        &sandbox_id,
+                        snapshot_id,
+                        Some(&owner),
+                        SnapshotOptions { include_memory },
+                    )
                     .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string(&snap)?);
                 } else {
+                    let mem_note = snap
+                        .memory
+                        .as_ref()
+                        .map_or_else(String::new, |m| format!(", memory={}B", m.size_bytes));
                     println!(
-                        "{} (parent={}, bytes={})",
+                        "{} (parent={}, disk={}B{mem_note})",
                         snap.id,
                         snap.parent.as_ref().map_or("none", SnapshotId::as_str),
                         snap.disk.size_bytes
@@ -577,8 +628,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     println!("no snapshots");
                 } else {
                     for s in snaps {
+                        let mem_col = s.memory.as_ref().map_or_else(
+                            || "mem=-".to_string(),
+                            |m| format!("mem={}B", m.size_bytes),
+                        );
                         println!(
-                            "{}\t{}\tparent={}\t{}B",
+                            "{}\t{}\tparent={}\tdisk={}B\t{mem_col}",
                             s.id,
                             s.owner_id,
                             s.parent.as_ref().map_or("-", SnapshotId::as_str),
@@ -613,6 +668,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             mem,
             ttl_ms,
             idle_timeout_ms,
+            require_memory,
         } => {
             let owner = resolve_owner(owner)?;
             let sandbox_id = match id {
@@ -638,7 +694,14 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if let Some(idle) = idle_timeout_ms {
                 config.idle_timeout_ms = idle;
             }
-            let record = engine.fork(&snapshot_id, Some(&owner), config).await?;
+            let record = engine
+                .fork_with_options(
+                    &snapshot_id,
+                    Some(&owner),
+                    config,
+                    ForkOptions { require_memory },
+                )
+                .await?;
             if cli.json {
                 println!("{}", serde_json::to_string(&record)?);
             } else {
@@ -1130,11 +1193,19 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
+struct FirecrackerCliOpts {
+    bin: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    rootfs: Option<PathBuf>,
+}
+
 fn build_vm_driver(
     driver: CliDriver,
     shim_bin: Option<PathBuf>,
     agent_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
+    fc: FirecrackerCliOpts,
 ) -> Result<Arc<dyn VmDriver>, CoreError> {
     Ok(match driver {
         CliDriver::Mock => Arc::new(MockVmDriver::new()),
@@ -1154,6 +1225,13 @@ fn build_vm_driver(
             }
             Arc::new(ShimVmDriver::new(cfg))
         }
+        CliDriver::Firecracker => {
+            let binary = resolve_shim_binary(shim_bin)?;
+            let dir = run_dir.unwrap_or_else(default_run_dir);
+            let cfg = ShimDriverConfig::new(binary, dir, "firecracker")
+                .with_firecracker(fc.bin, fc.kernel, fc.initrd, fc.rootfs);
+            Arc::new(ShimVmDriver::new(cfg))
+        }
     })
 }
 
@@ -1163,9 +1241,10 @@ fn build_engine(
     shim_bin: Option<PathBuf>,
     agent_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
+    fc: FirecrackerCliOpts,
     vault: SecretVault,
 ) -> Result<FleetEngine, CoreError> {
-    let vm_driver = build_vm_driver(driver, shim_bin, agent_bin, run_dir)?;
+    let vm_driver = build_vm_driver(driver, shim_bin, agent_bin, run_dir, fc)?;
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
     let network = Arc::new(HostNetworkDriver::new(vault, data_dir.join("certs")));

@@ -11,8 +11,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fleet_core::{
-    EgressPolicy, ExecOutcome, ImageSummary, ResourceLimits, SandboxConfig, SandboxRecord,
-    SandboxSource, SandboxState, Snapshot, VmCapabilities, WorkspaceDiff, WorkspaceMountMode,
+    BackendAbiVersion, EgressPolicy, ExecOutcome, ForkOptions, ImageSummary, ResourceLimits,
+    SandboxConfig, SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions,
+    VmCapabilities, WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_engine::ReconcileReport;
 use fleet_proto::{
@@ -126,6 +127,7 @@ struct HealthResponse {
     status: &'static str,
     version: &'static str,
     driver: &'static str,
+    backend_abi: BackendAbiVersion,
     capabilities: VmCapabilities,
 }
 
@@ -134,6 +136,7 @@ async fn healthz(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> 
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         driver: state.engine.driver_name(),
+        backend_abi: state.engine.driver_backend_abi(),
         capabilities: state.engine.driver_capabilities(),
     })
 }
@@ -618,6 +621,8 @@ async fn destroy_sandbox(
 #[derive(Debug, Deserialize)]
 struct CreateSnapshotBody {
     id: Option<SnapshotId>,
+    #[serde(default)]
+    include_memory: bool,
 }
 
 async fn create_snapshot(
@@ -633,7 +638,14 @@ async fn create_snapshot(
     };
     let snap = state
         .engine
-        .snapshot(&id, snapshot_id, Some(&owner))
+        .snapshot_with_options(
+            &id,
+            snapshot_id,
+            Some(&owner),
+            SnapshotOptions {
+                include_memory: body.include_memory,
+            },
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(snap)))
 }
@@ -665,6 +677,8 @@ struct ForkSnapshotBody {
     limits: Option<ResourceLimits>,
     ttl_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
+    #[serde(default)]
+    require_memory: bool,
 }
 
 async fn fork_snapshot(
@@ -697,7 +711,14 @@ async fn fork_snapshot(
     }
     let record = state
         .engine
-        .fork(&snapshot_id, Some(&owner), config)
+        .fork_with_options(
+            &snapshot_id,
+            Some(&owner),
+            config,
+            ForkOptions {
+                require_memory: body.require_memory,
+            },
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(record)))
 }

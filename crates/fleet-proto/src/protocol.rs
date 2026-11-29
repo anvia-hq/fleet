@@ -221,10 +221,21 @@ pub enum ShimRequest {
     Status,
     Exec(ExecRequest),
     PtyOpen(PtyOpenRequest),
-    PtyInput { data: Vec<u8> },
-    PtyResize { cols: u16, rows: u16 },
+    PtyInput {
+        data: Vec<u8>,
+    },
+    PtyResize {
+        cols: u16,
+        rows: u16,
+    },
     PtyClose,
     SyncFs,
+    MemorySnapshot {
+        state_path: String,
+        mem_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_path: Option<String>,
+    },
     Stop,
 }
 
@@ -247,6 +258,10 @@ pub enum ShimResponse {
         exit_code: i32,
     },
     SyncFsOk,
+    MemorySnapshotOk {
+        state_bytes: u64,
+        mem_bytes: u64,
+    },
     StopAck,
     Error {
         code: ProtoErrorCode,

@@ -136,6 +136,11 @@ impl From<CoreError> for ApiError {
                     "runtime driver error".to_string(),
                 )
             }
+            CoreError::UnsupportedCapability(_) => (
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_capability",
+                err.to_string(),
+            ),
         };
 
         Self {

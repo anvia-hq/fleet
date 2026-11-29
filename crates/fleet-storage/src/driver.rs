@@ -5,15 +5,15 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, DiskSnapshotRef, ImageSummary, SandboxConfig, SandboxSource, SnapshotDiskOutcome,
-    StorageDriver, WorkspaceDiff, WorkspaceMountMode,
+    CoreError, DiskSnapshotRef, ImageSummary, MemoryRestoreSpec, MemorySnapshotRef, SandboxConfig,
+    SandboxSource, SnapshotDiskOutcome, StorageDriver, WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_proto::{
     FsEntry, FsEntryKind, MAX_FS_LIST_ENTRIES, MAX_FS_PAYLOAD_BYTES, SandboxId, SnapshotId,
 };
 use sha2::{Digest, Sha256};
 
-use crate::cow::clone_tree;
+use crate::cow::{clone_file, clone_tree};
 use crate::oci::{ImageReference, OciClient};
 use crate::safe_path::ensure_ancestors_within_root;
 use crate::store::ContentStore;
@@ -269,6 +269,260 @@ impl StorageDriver for LocalStorageDriver {
         })
         .await
         .map_err(|err| CoreError::Storage(format!("snapshot_workspace_path task failed: {err}")))?
+    }
+
+    async fn prepare_memory_snapshot_staging(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> Result<(String, String, String), CoreError> {
+        let store = self.store.clone();
+        let snap_id = snapshot_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, String, String), CoreError> {
+            let staging = store.root().join("tmp").join(format!(
+                "mem-{}-{}",
+                snap_id.as_str(),
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&staging).map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed creating memory snapshot staging dir '{}': {err}",
+                    staging.display()
+                ))
+            })?;
+            set_private_dir_mode(&staging)?;
+            let state_path = staging.join("vmstate.bin");
+            let mem_path = staging.join("mem.bin");
+            let disk_path = staging.join("rootfs.ext4");
+            Ok((
+                state_path.to_string_lossy().into_owned(),
+                mem_path.to_string_lossy().into_owned(),
+                disk_path.to_string_lossy().into_owned(),
+            ))
+        })
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "prepare_memory_snapshot_staging task failed: {err}"
+            ))
+        })?
+    }
+
+    async fn commit_memory_snapshot(
+        &self,
+        snapshot_id: &SnapshotId,
+        state_path: &str,
+        mem_path: &str,
+    ) -> Result<MemorySnapshotRef, CoreError> {
+        let store = self.store.clone();
+        let snap_id = snapshot_id.clone();
+        let state_src = PathBuf::from(state_path);
+        let mem_src = PathBuf::from(mem_path);
+
+        tokio::task::spawn_blocking(move || -> Result<MemorySnapshotRef, CoreError> {
+            let tmp_root = fs::canonicalize(store.root().join("tmp")).map_err(|err| {
+                CoreError::Storage(format!("failed canonicalizing storage tmp root: {err}"))
+            })?;
+            verify_regular_file_under(&state_src, &tmp_root)?;
+            verify_regular_file_under(&mem_src, &tmp_root)?;
+
+            let canonical_state = fs::canonicalize(&state_src).map_err(|err| {
+                CoreError::Storage(format!("failed canonicalizing vmstate staging file: {err}"))
+            })?;
+            let canonical_mem = fs::canonicalize(&mem_src).map_err(|err| {
+                CoreError::Storage(format!("failed canonicalizing mem staging file: {err}"))
+            })?;
+            let staging_dir = canonical_state
+                .parent()
+                .ok_or_else(|| CoreError::Storage("vmstate staging file has no parent dir".into()))?
+                .to_path_buf();
+            if canonical_mem.parent() != Some(staging_dir.as_path())
+                || !staging_dir.starts_with(&tmp_root)
+                || staging_dir == tmp_root
+            {
+                return Err(CoreError::Storage(
+                    "memory snapshot staging files must share a private staging directory under tmp"
+                        .into(),
+                ));
+            }
+            if canonical_state.file_name().and_then(|n| n.to_str()) != Some("vmstate.bin")
+                || canonical_mem.file_name().and_then(|n| n.to_str()) != Some("mem.bin")
+            {
+                return Err(CoreError::Storage(
+                    "unexpected memory snapshot staging filenames".into(),
+                ));
+            }
+
+            let optional_disk = staging_dir.join("rootfs.ext4");
+            let has_disk = match fs::symlink_metadata(&optional_disk) {
+                Ok(_) => {
+                    verify_regular_file_under(&optional_disk, &staging_dir)?;
+                    set_private_file_mode(&optional_disk)?;
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(CoreError::Storage(format!(
+                        "failed inspecting staged rootfs.ext4: {err}"
+                    )));
+                }
+            };
+
+            set_private_dir_mode(&staging_dir)?;
+            set_private_file_mode(&canonical_state)?;
+            set_private_file_mode(&canonical_mem)?;
+
+            let (digest, size_bytes) = hash_memory_snapshot_bundle(
+                &canonical_state,
+                &canonical_mem,
+                if has_disk { Some(&optional_disk) } else { None },
+            )?;
+
+            let snap_dir = store.snapshot_dir(&snap_id);
+            if !snap_dir.is_dir() {
+                return Err(CoreError::Storage(format!(
+                    "snapshot directory '{}' does not exist for memory commit",
+                    snap_dir.display()
+                )));
+            }
+            let mem_dir = snap_dir.join("memory");
+            if fs::symlink_metadata(&mem_dir).is_ok() {
+                return Err(CoreError::Storage(format!(
+                    "snapshot memory directory '{}' already exists",
+                    mem_dir.display()
+                )));
+            }
+
+            // Single atomic directory rename commits vmstate.bin + mem.bin (+ optional rootfs.ext4)
+            // together and leaves zero stray staging directories under `tmp/`.
+            fs::rename(&staging_dir, &mem_dir).map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed committing memory snapshot '{}' -> '{}': {err}",
+                    staging_dir.display(),
+                    mem_dir.display()
+                ))
+            })?;
+
+            Ok(MemorySnapshotRef { digest, size_bytes })
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("commit_memory_snapshot task failed: {err}")))?
+    }
+
+    async fn cleanup_memory_staging(&self, state_path: &str) -> Result<(), CoreError> {
+        let store = self.store.clone();
+        let state_src = PathBuf::from(state_path);
+        tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+            let Ok(tmp_root) = fs::canonicalize(store.root().join("tmp")) else {
+                return Ok(());
+            };
+            let Some(parent) = state_src.parent() else {
+                return Ok(());
+            };
+            let Ok(canonical_parent) = fs::canonicalize(parent) else {
+                return Ok(());
+            };
+            if canonical_parent.starts_with(&tmp_root) && canonical_parent != tmp_root {
+                let _ = fs::remove_dir_all(&canonical_parent);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("cleanup_memory_staging task failed: {err}")))?
+    }
+
+    async fn prepare_memory_restore(
+        &self,
+        snapshot_id: &SnapshotId,
+        target_sandbox_id: &SandboxId,
+        expected_digest: &str,
+    ) -> Result<Option<MemoryRestoreSpec>, CoreError> {
+        let store = self.store.clone();
+        let snap_id = snapshot_id.clone();
+        let sandbox_id = target_sandbox_id.clone();
+        let expected = expected_digest.to_string();
+
+        tokio::task::spawn_blocking(move || -> Result<Option<MemoryRestoreSpec>, CoreError> {
+            let canonical_snap = fs::canonicalize(store.snapshot_dir(&snap_id)).map_err(|err| {
+                CoreError::Storage(format!("failed canonicalizing snapshot dir: {err}"))
+            })?;
+            let mem_dir = canonical_snap.join("memory");
+            let mem_dir_meta = fs::symlink_metadata(&mem_dir).map_err(|err| {
+                CoreError::Storage(format!(
+                    "memory snapshot directory '{}' missing or unreadable: {err}",
+                    mem_dir.display()
+                ))
+            })?;
+            if mem_dir_meta.file_type().is_symlink() || !mem_dir_meta.is_dir() {
+                return Err(CoreError::Storage(format!(
+                    "memory snapshot path '{}' must be a regular directory",
+                    mem_dir.display()
+                )));
+            }
+
+            let state_src = mem_dir.join("vmstate.bin");
+            let mem_src = mem_dir.join("mem.bin");
+            verify_regular_file_under(&state_src, &canonical_snap)?;
+            verify_regular_file_under(&mem_src, &canonical_snap)?;
+
+            let disk_src = mem_dir.join("rootfs.ext4");
+            let has_disk = match fs::symlink_metadata(&disk_src) {
+                Ok(_) => {
+                    verify_regular_file_under(&disk_src, &canonical_snap)?;
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(CoreError::Storage(format!(
+                        "failed inspecting snapshot rootfs.ext4: {err}"
+                    )));
+                }
+            };
+
+            let (actual_digest, _) = hash_memory_snapshot_bundle(
+                &state_src,
+                &mem_src,
+                if has_disk { Some(&disk_src) } else { None },
+            )?;
+            if actual_digest != expected {
+                return Err(CoreError::Storage(format!(
+                    "memory snapshot '{}' digest mismatch: expected '{expected}', got '{actual_digest}'",
+                    snap_id
+                )));
+            }
+
+            // CoW-clone `mem.bin` (and optional `rootfs.ext4`) into the new sandbox's private
+            // directory so concurrent forks never mutate the immutable parent snapshot files.
+            let target_dir = store.sandbox_dir(&sandbox_id);
+            fs::create_dir_all(&target_dir).map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed creating sandbox dir '{}': {err}",
+                    target_dir.display()
+                ))
+            })?;
+            set_private_dir_mode(&target_dir)?;
+
+            let cloned_mem = target_dir.join("restore_mem.bin");
+            clone_file(&mem_src, &cloned_mem)?;
+            set_private_file_mode(&cloned_mem)?;
+
+            let rootfs_image_path = if has_disk {
+                let cloned_disk = target_dir.join("restore_rootfs.ext4");
+                clone_file(&disk_src, &cloned_disk)?;
+                set_private_file_mode(&cloned_disk)?;
+                Some(cloned_disk.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+
+            Ok(Some(MemoryRestoreSpec {
+                state_path: state_src.to_string_lossy().into_owned(),
+                mem_path: cloned_mem.to_string_lossy().into_owned(),
+                rootfs_image_path,
+                digest: actual_digest,
+            }))
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("prepare_memory_restore task failed: {err}")))?
     }
 
     async fn delete_snapshot(&self, snapshot_id: &SnapshotId) -> Result<(), CoreError> {
@@ -559,6 +813,123 @@ fn collect_entries(
     Ok(())
 }
 
+fn set_private_dir_mode(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed setting 0700 permissions on '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn set_private_file_mode(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed setting 0600 permissions on '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn verify_regular_file_under(path: &Path, canonical_root: &Path) -> Result<(), CoreError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        CoreError::Storage(format!(
+            "memory snapshot file '{}' missing or unreadable: {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Storage(format!(
+            "memory snapshot file '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed canonicalizing memory snapshot file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(CoreError::Storage(format!(
+            "memory snapshot file '{}' escapes expected storage root",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Computes a domain-separated SHA-256 digest and total byte size across
+/// `(vmstate.bin, mem.bin, optional rootfs.ext4)`.
+fn hash_memory_snapshot_bundle(
+    state_path: &Path,
+    mem_path: &Path,
+    disk_path: Option<&Path>,
+) -> Result<(String, u64), CoreError> {
+    let mut hasher = Sha256::new();
+    let state_len = hash_file_into(state_path, b"vmstate\0", &mut hasher)?;
+    let mem_len = hash_file_into(mem_path, b"mem\0", &mut hasher)?;
+    let disk_len = match disk_path {
+        Some(path) => hash_file_into(path, b"disk\0", &mut hasher)?,
+        None => 0,
+    };
+    let digest_bytes = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((
+        format!("sha256:{hex}"),
+        state_len.saturating_add(mem_len).saturating_add(disk_len),
+    ))
+}
+
+fn hash_file_into(path: &Path, label: &[u8], hasher: &mut Sha256) -> Result<u64, CoreError> {
+    let mut file = fs::File::open(path).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed opening '{}' for hashing: {err}",
+            path.display()
+        ))
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|err| CoreError::Storage(format!("failed stating '{}': {err}", path.display())))?
+        .len();
+    hasher.update(label);
+    hasher.update(len.to_be_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading '{}' for hashing: {err}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use flate2::Compression;
@@ -699,6 +1070,86 @@ mod tests {
         let listed = driver.fs_list(&cfg.id, "src").await?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "keep.rs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_snapshot_stages_commits_verifies_digest_and_isolates_cow_forks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-mem-snap-{}", uuid::Uuid::new_v4())));
+        let driver = LocalStorageDriver::open(&tmp.0)?;
+        let sbx_src = SandboxId::new("sbx-mem-src")?;
+        let snap_id = SnapshotId::new("snap-mem-1")?;
+
+        let rootfs_dir = driver.store().sandbox_rootfs_dir(&sbx_src);
+        fs::create_dir_all(&rootfs_dir)?;
+        fs::write(rootfs_dir.join("marker"), b"ok")?;
+
+        let (state_stage, mem_stage, disk_stage) =
+            driver.prepare_memory_snapshot_staging(&snap_id).await?;
+        let staging_parent = Path::new(&state_stage)
+            .parent()
+            .ok_or("missing staging parent")?
+            .to_path_buf();
+        fs::write(&state_stage, b"vcpu-state-v1")?;
+        fs::write(&mem_stage, b"guest-ram-pages-initial")?;
+        fs::write(&disk_stage, b"ext4-block-image-initial")?;
+
+        let _disk = driver.snapshot_disk(&sbx_src, &snap_id).await?;
+        let mem_ref = driver
+            .commit_memory_snapshot(&snap_id, &state_stage, &mem_stage)
+            .await?;
+        assert!(mem_ref.digest.starts_with("sha256:"));
+        assert_eq!(
+            mem_ref.size_bytes,
+            ("vcpu-state-v1".len()
+                + "guest-ram-pages-initial".len()
+                + "ext4-block-image-initial".len()) as u64
+        );
+        // Atomic directory rename leaves ZERO leaked staging dir under `tmp/`.
+        assert!(!staging_parent.exists());
+
+        // Fork 1 and Fork 2 get independent CoW clones of mem.bin AND rootfs.ext4.
+        let fork1 = SandboxId::new("sbx-mem-fork1")?;
+        let fork2 = SandboxId::new("sbx-mem-fork2")?;
+        let restore1 = driver
+            .prepare_memory_restore(&snap_id, &fork1, &mem_ref.digest)
+            .await?
+            .ok_or("expected MemoryRestoreSpec for fork1")?;
+        let restore2 = driver
+            .prepare_memory_restore(&snap_id, &fork2, &mem_ref.digest)
+            .await?
+            .ok_or("expected MemoryRestoreSpec for fork2")?;
+
+        assert_ne!(restore1.mem_path, restore2.mem_path);
+        fs::write(&restore1.mem_path, b"mutated-fork1-ram")?;
+        assert_eq!(fs::read(&restore2.mem_path)?, b"guest-ram-pages-initial");
+
+        let disk1 = restore1
+            .rootfs_image_path
+            .as_deref()
+            .ok_or("expected cloned rootfs.ext4 for fork1")?;
+        let disk2 = restore2
+            .rootfs_image_path
+            .as_deref()
+            .ok_or("expected cloned rootfs.ext4 for fork2")?;
+        assert_ne!(disk1, disk2);
+        fs::write(disk1, b"mutated-fork1-ext4")?;
+        assert_eq!(fs::read(disk2)?, b"ext4-block-image-initial");
+
+        // Digest mismatch must fail closed.
+        let bad = driver
+            .prepare_memory_restore(&snap_id, &fork2, "sha256:0000")
+            .await;
+        assert!(bad.is_err());
+
+        // Deleted memory file must fail closed (never silently return Ok(None)).
+        fs::remove_file(driver.store().snapshot_dir(&snap_id).join("memory/mem.bin"))?;
+        let missing = driver
+            .prepare_memory_restore(&snap_id, &fork2, &mem_ref.digest)
+            .await;
+        assert!(missing.is_err());
         Ok(())
     }
 }
