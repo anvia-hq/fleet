@@ -93,6 +93,7 @@ resolve_install_dir() {
 # True when every entry in $1 is the marker or a file the installer recorded in the marker.
 bin_is_ours() {
   dir="$1"
+  [ ! -L "${dir}" ] || return 1
   [ -f "${dir}/${MARKER}" ] || return 1
   for entry in "${dir}"/* "${dir}"/.[!.]*; do
     if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then continue; fi
@@ -232,6 +233,9 @@ main() {
   old_dir="${INSTALL_DIR}/.bin.old.$$"
   if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
     if [ -f "${BIN_DIR}/${MARKER}" ]; then
+      # Re-check right before the swap: bin/ may have changed during the download.
+      bin_is_ours "${BIN_DIR}" ||
+        fail "${BIN_DIR} changed during the download and now holds files this installer did not put there; nothing was replaced"
       mv -- "${BIN_DIR}" "${old_dir}" || fail "could not replace the existing install in ${BIN_DIR}"
     else
       rmdir -- "${BIN_DIR}" || fail "could not replace the empty directory ${BIN_DIR}"
