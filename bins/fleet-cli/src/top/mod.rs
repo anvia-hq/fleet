@@ -5,6 +5,7 @@
 
 mod app;
 mod metrics;
+mod theme;
 mod ui;
 
 use std::io::IsTerminal;

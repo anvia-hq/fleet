@@ -3,16 +3,20 @@
 use fleet_core::{EventKind, SandboxState};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
+    Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Sparkline, Table, TableState, Tabs, Wrap,
 };
 
 use super::app::{App, SandboxRow, SnapshotRow, Tab};
+use super::theme::{self, ACCENT, BAD, CHIP_BG, DIM, FAINT, OK, SELECTED_BG, TEXT, WARN};
 
+/// Below this width the sandbox table drops its inline bars and shows plain numbers.
+const BARS_MIN_TABLE_COLS: u16 = 80;
 const WIDE_LAYOUT_MIN_COLS: u16 = 110;
-const ID_COLUMN: usize = 22;
+const ID_COLUMN: usize = 20;
+const BAR_WIDTH: usize = 5;
 
 #[must_use]
 pub fn format_duration_ms(ms: u64) -> String {
@@ -57,34 +61,60 @@ fn clip(text: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
-fn state_style(state: SandboxState) -> Style {
-    let color = match state {
-        SandboxState::Running => Color::Green,
-        SandboxState::Stopped | SandboxState::Destroyed => Color::DarkGray,
-        SandboxState::Failed => Color::Red,
-        SandboxState::Creating
-        | SandboxState::Starting
-        | SandboxState::Stopping
-        | SandboxState::Snapshotting => Color::Yellow,
-    };
-    Style::default().fg(color)
+/// CPU as a fraction of the VM's vCPU allotment (one vCPU when limits are unknown).
+fn cpu_ratio(row: &SandboxRow) -> Option<f64> {
+    let pct = row.usage.as_ref()?.cpu_percent?;
+    let vcpus = row.limits.as_ref().map_or(1, |l| u32::from(l.vcpus.max(1)));
+    Some(f64::from(pct) / (f64::from(vcpus) * 100.0))
 }
 
-fn cpu_text(row: &SandboxRow) -> String {
-    match row.usage.as_ref().and_then(|u| u.cpu_percent) {
-        Some(pct) => format!("{pct:.0}%"),
-        None => "-".into(),
+fn mem_ratio(row: &SandboxRow) -> Option<f64> {
+    let usage = row.usage.as_ref()?;
+    let limit = row.limits.as_ref()?;
+    if limit.memory_mib == 0 {
+        return None;
     }
+    Some(usage.rss_kib as f64 / 1024.0 / f64::from(limit.memory_mib))
 }
 
-fn mem_text(row: &SandboxRow) -> String {
+fn cpu_cell(row: &SandboxRow, bar_width: usize) -> Cell<'static> {
+    let Some(pct) = row.usage.as_ref().and_then(|u| u.cpu_percent) else {
+        return Cell::from(Span::styled("-", theme::dim()));
+    };
+    let mut spans = Vec::new();
+    if bar_width > 0 {
+        spans.extend(theme::bar_spans(cpu_ratio(row).unwrap_or(0.0), bar_width));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(format!("{pct:>3.0}%"), theme::text()));
+    Cell::from(Line::from(spans))
+}
+
+fn mem_cell(row: &SandboxRow, bar_width: usize) -> Cell<'static> {
     let Some(usage) = &row.usage else {
-        return "-".into();
+        return Cell::from(Span::styled("-", theme::dim()));
     };
-    match &row.limits {
-        Some(l) => format!("{}/{}M", format_kib(usage.rss_kib), l.memory_mib),
-        None => format_kib(usage.rss_kib),
+    let mut spans = Vec::new();
+    if bar_width > 0 {
+        spans.extend(theme::bar_spans(mem_ratio(row).unwrap_or(0.0), bar_width));
+        spans.push(Span::raw(" "));
     }
+    spans.push(Span::styled(format_kib(usage.rss_kib), theme::text()));
+    Cell::from(Line::from(spans))
+}
+
+fn state_cell(state: SandboxState) -> Cell<'static> {
+    let (dot, color) = theme::state_glyph(state);
+    let label_style = match state {
+        SandboxState::Running => Style::default().fg(OK),
+        SandboxState::Failed => Style::default().fg(BAD),
+        SandboxState::Stopped | SandboxState::Destroyed => theme::dim(),
+        _ => Style::default().fg(WARN),
+    };
+    Cell::from(Line::from(vec![
+        Span::styled(format!("{dot} "), Style::default().fg(color)),
+        Span::styled(state.to_string(), label_style),
+    ]))
 }
 
 pub fn render(app: &App, frame: &mut Frame) {
@@ -92,7 +122,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Min(5),
             Constraint::Length(1),
         ])
@@ -105,108 +135,198 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
 }
 
-fn render_header(app: &App, frame: &mut Frame, area: Rect) {
-    let running = app
-        .sandboxes
-        .iter()
-        .filter(|s| s.state == SandboxState::Running)
-        .count();
-    let stopped = app
-        .sandboxes
-        .iter()
-        .filter(|s| s.state == SandboxState::Stopped)
-        .count();
-    let failed = app
-        .sandboxes
-        .iter()
-        .filter(|s| s.state == SandboxState::Failed)
-        .count();
-    let (cpu, rss) = app
-        .sandboxes
-        .iter()
-        .filter_map(|s| s.usage.as_ref())
-        .fold((0.0f32, 0u64), |(cpu, rss), u| {
-            (cpu + u.cpu_percent.unwrap_or(0.0), rss + u.rss_kib)
-        });
+/// A small filled badge such as `● 2 running`.
+fn badge(
+    dot: &'static str,
+    count: usize,
+    label: &str,
+    color: ratatui::style::Color,
+) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!("{dot} "), Style::default().fg(color)),
+        Span::styled(
+            format!("{count} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{label}   "), theme::dim()),
+    ]
+}
 
-    let mut spans = vec![
-        Span::styled(
-            format!("{} ", app.driver),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!("│ {} sandboxes ", app.sandboxes.len())),
-        Span::styled(
-            format!("{running} running "),
-            Style::default().fg(Color::Green),
-        ),
-        Span::styled(
-            format!("{stopped} stopped "),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ];
-    if failed > 0 {
-        spans.push(Span::styled(
-            format!("{failed} failed "),
-            Style::default().fg(Color::Red),
-        ));
+fn render_header(app: &App, frame: &mut Frame, area: Rect) {
+    let count = |state: SandboxState| app.sandboxes.iter().filter(|s| s.state == state).count();
+    let (running, stopped, failed) = (
+        count(SandboxState::Running),
+        count(SandboxState::Stopped),
+        count(SandboxState::Failed),
+    );
+
+    let (mut cpu_pct, mut rss_kib) = (0.0f64, 0u64);
+    let (mut cpu_capacity, mut mem_capacity_mib) = (0.0f64, 0.0f64);
+    for s in app.sandboxes.iter().filter(|s| s.usage.is_some()) {
+        if let Some(u) = &s.usage {
+            cpu_pct += f64::from(u.cpu_percent.unwrap_or(0.0));
+            rss_kib += u.rss_kib;
+        }
+        let limits = s.limits.as_ref();
+        cpu_capacity += limits.map_or(1.0, |l| f64::from(l.vcpus.max(1))) * 100.0;
+        mem_capacity_mib += limits.map_or(0.0, |l| f64::from(l.memory_mib));
     }
-    spans.push(Span::raw(format!(
-        "│ cpu {cpu:.0}% │ mem {} │ {} snapshots │ every {}s",
-        format_kib(rss),
-        app.snapshots.len(),
-        app.interval.as_secs().max(1)
-    )));
+    let cpu_ratio = if cpu_capacity > 0.0 {
+        cpu_pct / cpu_capacity
+    } else {
+        0.0
+    };
+    let mem_ratio = if mem_capacity_mib > 0.0 {
+        rss_kib as f64 / 1024.0 / mem_capacity_mib
+    } else {
+        0.0
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // Row 1: title on the left, refresh state on the right.
+    let mut right = vec![Span::styled(
+        format!(
+            "{}  ·  every {}s",
+            app.driver,
+            app.interval.as_secs().max(1)
+        ),
+        theme::dim(),
+    )];
     if app.paused {
-        spans.push(Span::styled(
-            " │ PAUSED",
+        right.push(Span::styled(
+            "   PAUSED ",
             Style::default()
-                .fg(Color::Yellow)
+                .fg(CHIP_BG)
+                .bg(WARN)
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    let right_width: u16 = right.iter().map(|s| s.width() as u16).sum();
+    let title_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(8),
+            Constraint::Length(right_width.min(rows[0].width)),
+        ])
+        .split(rows[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ◆ ", Style::default().fg(ACCENT)),
+            Span::styled("fleet top", theme::accent()),
+        ])),
+        title_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(right)).alignment(Alignment::Right),
+        title_cols[1],
+    );
 
-    let block = Block::default().borders(Borders::ALL).title(" fleet top ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(inner);
-    frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
-    let titles: Vec<&str> = Tab::ALL.iter().map(|t| t.title()).collect();
+    // Row 2: state badges, then fleet-wide load bars.
+    let mut line = vec![Span::raw(" ")];
+    line.extend(badge("●", running, "running", OK));
+    line.extend(badge("○", stopped, "stopped", DIM));
+    if failed > 0 {
+        line.extend(badge("✖", failed, "failed", BAD));
+    }
+    line.extend(badge(
+        "◆",
+        app.snapshots.len(),
+        if app.snapshots.len() == 1 {
+            "snapshot"
+        } else {
+            "snapshots"
+        },
+        ACCENT,
+    ));
+    line.push(Span::styled("cpu ", theme::dim()));
+    line.extend(theme::bar_spans(cpu_ratio, 10));
+    line.push(Span::styled(
+        format!(" {:>3.0}%   ", cpu_pct),
+        theme::text(),
+    ));
+    line.push(Span::styled("mem ", theme::dim()));
+    line.extend(theme::bar_spans(mem_ratio, 10));
+    line.push(Span::styled(
+        format!(" {}", format_kib(rss_kib)),
+        theme::text(),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(line)), rows[1]);
+
+    // Row 3: view tabs.
+    let titles: Vec<Line> = Tab::ALL
+        .iter()
+        .map(|t| Line::from(format!(" {} ", t.title())))
+        .collect();
     frame.render_widget(
         Tabs::new(titles)
             .select(app.tab.position())
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-            .divider("│"),
-        rows[1],
+            .style(theme::dim())
+            .highlight_style(
+                Style::default()
+                    .fg(ACCENT)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )
+            .divider(Span::styled("·", Style::default().fg(FAINT))),
+        rows[2],
     );
+}
+
+/// A key hint rendered as a chip followed by its label.
+fn key_hint(key: &str, label: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!(" {key} "), Style::default().fg(TEXT).bg(CHIP_BG)),
+        Span::styled(format!(" {label}   "), theme::dim()),
+    ]
 }
 
 fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
     let line = match &app.error {
-        Some(err) => Line::from(Span::styled(err.clone(), Style::default().fg(Color::Red))),
-        None => Line::from(Span::styled(
-            "q quit  tab/1-3 switch  ↑↓/jk move  g/G top/bottom  p pause  ? help",
-            Style::default().fg(Color::DarkGray),
-        )),
+        Some(err) => Line::from(Span::styled(format!(" {err}"), Style::default().fg(BAD))),
+        None => {
+            let mut spans = vec![Span::raw(" ")];
+            for (key, label) in [
+                ("q", "quit"),
+                ("tab", "view"),
+                ("↑↓", "move"),
+                ("g/G", "ends"),
+                ("p", "pause"),
+                ("?", "help"),
+            ] {
+                spans.extend(key_hint(key, label));
+            }
+            Line::from(spans)
+        }
     };
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_body(app: &App, frame: &mut Frame, area: Rect) {
-    let direction = if area.width >= WIDE_LAYOUT_MIN_COLS {
-        Direction::Horizontal
-    } else {
-        Direction::Vertical
-    };
     if app.tab == Tab::Events {
         render_event_table(app, frame, area);
         return;
     }
+    let (direction, constraints) = if area.width >= WIDE_LAYOUT_MIN_COLS {
+        (
+            Direction::Horizontal,
+            [Constraint::Percentage(64), Constraint::Percentage(36)],
+        )
+    } else {
+        (
+            Direction::Vertical,
+            [Constraint::Percentage(55), Constraint::Percentage(45)],
+        )
+    };
     let parts = Layout::default()
         .direction(direction)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .constraints(constraints)
         .split(area);
     match app.tab {
         Tab::Sandboxes => {
@@ -222,8 +342,8 @@ fn render_body(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn header_row<'a>(cells: &[&'a str]) -> Row<'a> {
-    Row::new(cells.iter().copied().map(str::to_string))
-        .style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
+    Row::new(cells.iter().map(|c| Cell::from(*c)))
+        .style(Style::default().fg(DIM).add_modifier(Modifier::BOLD))
 }
 
 fn table_state(selected: usize, rows: usize) -> TableState {
@@ -234,53 +354,72 @@ fn table_state(selected: usize, rows: usize) -> TableState {
     state
 }
 
-fn empty_hint(app: &App, noun: &str) -> Option<Paragraph<'static>> {
-    if app.loaded {
-        Some(Paragraph::new(format!("no {noun}")).alignment(Alignment::Center))
+fn selection_style() -> Style {
+    Style::default()
+        .bg(SELECTED_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn empty_hint(app: &App, noun: &str) -> Paragraph<'static> {
+    let text = if app.loaded {
+        format!("no {noun}")
     } else {
-        Some(Paragraph::new("loading…").alignment(Alignment::Center))
-    }
+        "loading…".to_string()
+    };
+    Paragraph::new(Span::styled(text, theme::dim())).alignment(Alignment::Center)
 }
 
 fn render_sandbox_table(app: &App, frame: &mut Frame, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" sandboxes ");
+    let block = theme::panel("sandboxes");
     if app.sandboxes.is_empty() {
-        if let Some(hint) = empty_hint(app, "sandboxes") {
-            frame.render_widget(hint.block(block), area);
-        }
+        frame.render_widget(empty_hint(app, "sandboxes").block(block), area);
         return;
     }
+    let bar_width = if area.width >= BARS_MIN_TABLE_COLS {
+        BAR_WIDTH
+    } else {
+        0
+    };
+    let bar_extra = if bar_width > 0 { bar_width + 1 } else { 0 };
     let rows = app.sandboxes.iter().map(|s| {
         Row::new(vec![
-            clip(&s.id, ID_COLUMN),
-            s.state.to_string(),
-            cpu_text(s),
-            mem_text(s),
-            format_duration_ms(app.now_ms.saturating_sub(s.created_at_ms)),
-            format_duration_ms(s.ttl_left_ms(app.now_ms)),
-            match s.idle_left_ms(app.now_ms) {
-                Some(ms) => format_duration_ms(ms),
-                None => "off".into(),
-            },
+            state_cell(s.state),
+            Cell::from(Span::styled(clip(&s.id, ID_COLUMN), theme::text())),
+            cpu_cell(s, bar_width),
+            mem_cell(s, bar_width),
+            Cell::from(Span::styled(
+                format_duration_ms(app.now_ms.saturating_sub(s.created_at_ms)),
+                theme::dim(),
+            )),
+            Cell::from(Span::styled(
+                format_duration_ms(s.ttl_left_ms(app.now_ms)),
+                theme::dim(),
+            )),
+            Cell::from(Span::styled(
+                s.idle_left_ms(app.now_ms)
+                    .map_or_else(|| "off".into(), format_duration_ms),
+                theme::dim(),
+            )),
         ])
-        .style(state_style(s.state))
     });
     let table = Table::new(
         rows,
         [
+            Constraint::Length(10),
             Constraint::Length(ID_COLUMN as u16),
-            Constraint::Length(12),
-            Constraint::Length(5),
-            Constraint::Length(12),
-            Constraint::Length(7),
-            Constraint::Length(7),
+            Constraint::Length((4 + bar_extra) as u16),
+            Constraint::Length((5 + bar_extra) as u16),
+            Constraint::Length(6),
+            Constraint::Length(6),
             Constraint::Length(5),
         ],
     )
     .header(header_row(&[
-        "ID", "STATE", "CPU", "MEM", "AGE", "TTL", "IDLE",
+        "STATE", "SANDBOX", "CPU", "MEM", "AGE", "TTL", "IDLE",
     ]))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .row_highlight_style(selection_style())
+    .highlight_symbol(Span::styled("▌", Style::default().fg(ACCENT)))
+    .column_spacing(1)
     .block(block);
     let mut state = table_state(app.selected_index(), app.sandboxes.len());
     frame.render_stateful_widget(table, area, &mut state);
@@ -288,18 +427,15 @@ fn render_sandbox_table(app: &App, frame: &mut Frame, area: Rect) {
 
 fn kv<'a>(key: &'a str, value: String) -> Line<'a> {
     Line::from(vec![
-        Span::styled(format!("{key:<10}"), Style::default().fg(Color::DarkGray)),
-        Span::raw(value),
+        Span::styled(format!("{key:<10}"), theme::dim()),
+        Span::styled(value, theme::text()),
     ])
 }
 
 fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" detail ");
+    let block = theme::panel("detail");
     let Some(s) = app.selected_sandbox() else {
-        frame.render_widget(
-            Block::default().borders(Borders::ALL).title(" detail "),
-            area,
-        );
+        frame.render_widget(block, area);
         return;
     };
     let inner = block.inner(area);
@@ -308,7 +444,7 @@ fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(6),
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Length(4),
         ])
         .split(inner);
@@ -362,8 +498,13 @@ fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
     };
     frame.render_widget(
         Gauge::default()
-            .block(Block::default().borders(Borders::TOP).title("host memory"))
-            .gauge_style(Style::default().fg(Color::Cyan))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(FAINT))
+                    .title(Span::styled("host memory", theme::dim())),
+            )
+            .gauge_style(Style::default().fg(theme::level_color(ratio)).bg(FAINT))
             .ratio(ratio)
             .label(label),
         parts[1],
@@ -380,10 +521,11 @@ fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
             .block(
                 Block::default()
                     .borders(Borders::TOP)
-                    .title("cpu (% of one core)"),
+                    .border_style(Style::default().fg(FAINT))
+                    .title(Span::styled("cpu (% of one core)", theme::dim())),
             )
             .max(vcpus * 100)
-            .style(Style::default().fg(Color::Green))
+            .style(Style::default().fg(ACCENT))
             .data(&history),
         parts[2],
     );
@@ -391,35 +533,33 @@ fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
 
 fn event_style(kind: EventKind) -> Style {
     if kind == EventKind::SandboxFailed {
-        Style::default().fg(Color::Red)
+        Style::default().fg(BAD)
     } else if kind.is_alert() {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(WARN)
     } else {
-        Style::default()
+        theme::text()
     }
 }
 
 fn render_event_table(app: &App, frame: &mut Frame, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" activity (newest first) ");
+    let block = theme::panel("activity · newest first");
     if app.events.is_empty() {
-        if let Some(hint) = empty_hint(app, "activity yet") {
-            frame.render_widget(hint.block(block), area);
-        }
+        frame.render_widget(empty_hint(app, "activity yet").block(block), area);
         return;
     }
     let rows = app.events.iter().map(|e| {
         Row::new(vec![
-            format!(
-                "{} ago",
-                format_duration_ms(app.now_ms.saturating_sub(e.at_ms))
-            ),
-            e.kind.to_string(),
-            clip(&e.subject, ID_COLUMN),
-            e.message.clone(),
+            Cell::from(Span::styled(
+                format!(
+                    "{} ago",
+                    format_duration_ms(app.now_ms.saturating_sub(e.at_ms))
+                ),
+                theme::dim(),
+            )),
+            Cell::from(Span::styled(e.kind.to_string(), event_style(e.kind))),
+            Cell::from(Span::styled(clip(&e.subject, ID_COLUMN), theme::text())),
+            Cell::from(Span::styled(e.message.clone(), theme::dim())),
         ])
-        .style(event_style(e.kind))
     });
     let table = Table::new(
         rows,
@@ -431,30 +571,38 @@ fn render_event_table(app: &App, frame: &mut Frame, area: Rect) {
         ],
     )
     .header(header_row(&["WHEN", "EVENT", "SUBJECT", "DETAIL"]))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .row_highlight_style(selection_style())
+    .highlight_symbol(Span::styled("▌", Style::default().fg(ACCENT)))
     .block(block);
     let mut state = table_state(app.selected_index(), app.events.len());
     frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn render_snapshot_table(app: &App, frame: &mut Frame, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" snapshots ");
+    let block = theme::panel("snapshots");
     if app.snapshots.is_empty() {
-        if let Some(hint) = empty_hint(app, "snapshots") {
-            frame.render_widget(hint.block(block), area);
-        }
+        frame.render_widget(empty_hint(app, "snapshots").block(block), area);
         return;
     }
     let rows = app.snapshots.iter().map(|s| {
         Row::new(vec![
-            clip(&s.id, ID_COLUMN),
-            clip(s.parent.as_deref().unwrap_or("-"), ID_COLUMN),
-            if s.has_memory {
-                format_bytes(s.memory_bytes)
-            } else {
-                "disk".into()
-            },
-            format_duration_ms(app.now_ms.saturating_sub(s.created_at_ms)),
+            Cell::from(Span::styled(clip(&s.id, ID_COLUMN), theme::text())),
+            Cell::from(Span::styled(
+                clip(s.parent.as_deref().unwrap_or("-"), ID_COLUMN),
+                theme::dim(),
+            )),
+            Cell::from(Span::styled(
+                if s.has_memory {
+                    format_bytes(s.memory_bytes)
+                } else {
+                    "disk".into()
+                },
+                theme::dim(),
+            )),
+            Cell::from(Span::styled(
+                format_duration_ms(app.now_ms.saturating_sub(s.created_at_ms)),
+                theme::dim(),
+            )),
         ])
     });
     let table = Table::new(
@@ -466,15 +614,16 @@ fn render_snapshot_table(app: &App, frame: &mut Frame, area: Rect) {
             Constraint::Length(7),
         ],
     )
-    .header(header_row(&["ID", "PARENT", "MEMORY", "AGE"]))
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .header(header_row(&["SNAPSHOT", "PARENT", "MEMORY", "AGE"]))
+    .row_highlight_style(selection_style())
+    .highlight_symbol(Span::styled("▌", Style::default().fg(ACCENT)))
     .block(block);
     let mut state = table_state(app.selected_index(), app.snapshots.len());
     frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn render_snapshot_detail(app: &App, frame: &mut Frame, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" detail ");
+    let block = theme::panel("detail");
     let Some(s) = app.selected_snapshot() else {
         frame.render_widget(block, area);
         return;
@@ -510,31 +659,38 @@ fn snapshot_lines(s: &SnapshotRow, now_ms: u64) -> Vec<Line<'static>> {
 }
 
 fn render_help(frame: &mut Frame, area: Rect) {
-    let width = 46.min(area.width);
-    let height = 12.min(area.height);
+    let width = 48.min(area.width);
+    let height = 13.min(area.height);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     };
+    let row = |keys: &str, what: &str| {
+        Line::from(vec![
+            Span::styled(format!(" {keys:<16}"), Style::default().fg(ACCENT)),
+            Span::styled(what.to_string(), theme::text()),
+        ])
+    };
     let text = vec![
-        Line::from("q / Esc / Ctrl-C   quit"),
-        Line::from("Tab, 1 2 3          switch view"),
-        Line::from("↑ ↓ / j k          move selection"),
-        Line::from("PgUp PgDn          move by 10"),
-        Line::from("g / G, Home / End  first / last"),
-        Line::from("p / Space          pause refresh"),
-        Line::from("?                  toggle this help"),
+        Line::from(""),
+        row("q  Esc  Ctrl-C", "quit"),
+        row("Tab  1 2 3", "switch view"),
+        row("↑ ↓  j k", "move selection"),
+        row("PgUp  PgDn", "move by 10"),
+        row("g G  Home End", "first / last"),
+        row("p  Space", "pause refresh"),
+        row("?", "toggle this help"),
         Line::from(""),
         Line::from(Span::styled(
-            "read-only: nothing here changes sandboxes",
-            Style::default().fg(Color::DarkGray),
+            " read-only: nothing here changes sandboxes",
+            theme::dim(),
         )),
     ];
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" help ")),
+        Paragraph::new(text).block(theme::panel("help").border_style(Style::default().fg(ACCENT))),
         popup,
     );
 }
@@ -673,6 +829,33 @@ mod tests {
         assert!(draw(&empty, 100, 20).contains("no sandboxes"));
         empty.fail("ps: boom".into());
         assert!(draw(&empty, 100, 20).contains("ps: boom"));
+    }
+
+    #[test]
+    fn table_shows_inline_bars_when_wide_and_plain_numbers_when_narrow() {
+        let wide = draw(&app(), 140, 30);
+        assert!(wide.contains('█') || wide.contains('░'), "no bars:\n{wide}");
+        assert!(wide.contains("12%"));
+        // A narrow terminal stacks the panes but keeps the table readable without bars.
+        let narrow = draw(&app(), 70, 30);
+        assert!(narrow.contains("12%"), "{narrow}");
+        let table_rows: Vec<&str> = narrow
+            .lines()
+            .filter(|l| l.contains("sbx-running"))
+            .collect();
+        assert!(table_rows.iter().all(|l| !l.contains('█')), "{narrow}");
+    }
+
+    #[test]
+    fn state_dots_distinguish_running_stopped_and_failed() {
+        let mut app = app();
+        app.sandboxes
+            .push(row("sbx-failed", SandboxState::Failed, false));
+        let screen = draw(&app, 140, 30);
+        for dot in ["●", "○", "✖"] {
+            assert!(screen.contains(dot), "missing {dot}:\n{screen}");
+        }
+        assert!(screen.contains("1 failed") || screen.contains("failed"));
     }
 
     #[test]
