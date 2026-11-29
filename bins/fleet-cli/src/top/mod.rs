@@ -15,10 +15,13 @@ use fleet_proto::OwnerId;
 use ratatui::crossterm::event::{self, Event};
 use tokio::sync::mpsc;
 
-use app::{App, Frame, SandboxRow, SnapshotRow};
+use app::{App, EventRow, Frame, SandboxRow, SnapshotRow};
 use metrics::Sampler;
 
 pub const MIN_INTERVAL_MS: u64 = 250;
+
+/// Most recent activity events shown in the Events tab.
+const EVENT_WINDOW: usize = 200;
 
 pub async fn run(
     engine: &FleetEngine,
@@ -112,6 +115,21 @@ async fn collect(
         .list_snapshots(owner)
         .await
         .map_err(|e| e.to_string())?;
+    let mut events: Vec<EventRow> = engine
+        .list_events(owner, None, EVENT_WINDOW)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|e| EventRow {
+            id: e.id,
+            at_ms: e.at_ms,
+            kind: e.kind,
+            subject: e.subject,
+            owner: e.owner_id.to_string(),
+            message: e.message,
+        })
+        .collect();
+    events.reverse();
 
     let any_pid = overview.iter().any(|o| o.record.shim_pid.is_some());
     // A failed `ps` only blanks the CPU/memory columns; the rest of the dashboard stays useful.
@@ -174,6 +192,7 @@ async fn collect(
         now_ms,
         sandboxes,
         snapshots,
+        events,
         warning: ps_error.map(|e| format!("cpu/mem unavailable: {e}")),
     })
 }

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use fleet_core::{ResourceLimits, SandboxState};
+use fleet_core::{EventKind, ResourceLimits, SandboxState};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::metrics::VmUsage;
@@ -12,16 +12,18 @@ use super::metrics::VmUsage;
 pub enum Tab {
     Sandboxes,
     Snapshots,
+    Events,
 }
 
 impl Tab {
-    pub const ALL: [Self; 2] = [Self::Sandboxes, Self::Snapshots];
+    pub const ALL: [Self; 3] = [Self::Sandboxes, Self::Snapshots, Self::Events];
 
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Sandboxes => "Sandboxes",
             Self::Snapshots => "Snapshots",
+            Self::Events => "Events",
         }
     }
 
@@ -29,14 +31,25 @@ impl Tab {
         match self {
             Self::Sandboxes => 0,
             Self::Snapshots => 1,
+            Self::Events => 2,
         }
     }
 
     #[must_use]
-    pub const fn other(self) -> Self {
+    pub const fn next(self) -> Self {
         match self {
             Self::Sandboxes => Self::Snapshots,
+            Self::Snapshots => Self::Events,
+            Self::Events => Self::Sandboxes,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Sandboxes => Self::Events,
             Self::Snapshots => Self::Sandboxes,
+            Self::Events => Self::Snapshots,
         }
     }
 
@@ -95,12 +108,24 @@ pub struct SnapshotRow {
     pub created_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    pub id: i64,
+    pub at_ms: u64,
+    pub kind: EventKind,
+    pub subject: String,
+    pub owner: String,
+    pub message: String,
+}
+
 /// One refresh worth of data pushed into the app.
 #[derive(Debug, Clone, Default)]
 pub struct Frame {
     pub now_ms: u64,
     pub sandboxes: Vec<SandboxRow>,
     pub snapshots: Vec<SnapshotRow>,
+    /// Newest first.
+    pub events: Vec<EventRow>,
     /// Non-fatal problem (for example `ps` failing) shown in the footer next to fresh data.
     pub warning: Option<String>,
 }
@@ -111,7 +136,8 @@ pub struct App {
     pub tab: Tab,
     pub sandboxes: Vec<SandboxRow>,
     pub snapshots: Vec<SnapshotRow>,
-    pub selected: [usize; 2],
+    pub events: Vec<EventRow>,
+    pub selected: [usize; 3],
     pub now_ms: u64,
     pub paused: bool,
     pub show_help: bool,
@@ -129,7 +155,8 @@ impl App {
             tab: Tab::Sandboxes,
             sandboxes: Vec::new(),
             snapshots: Vec::new(),
-            selected: [0, 0],
+            events: Vec::new(),
+            selected: [0, 0, 0],
             now_ms: 0,
             paused: false,
             show_help: false,
@@ -144,6 +171,7 @@ impl App {
         self.now_ms = frame.now_ms;
         self.sandboxes = frame.sandboxes;
         self.snapshots = frame.snapshots;
+        self.events = frame.events;
         self.error = frame.warning;
         self.loaded = true;
         self.clamp_selection();
@@ -158,6 +186,7 @@ impl App {
         match self.tab {
             Tab::Sandboxes => self.sandboxes.len(),
             Tab::Snapshots => self.snapshots.len(),
+            Tab::Events => self.events.len(),
         }
     }
 
@@ -177,7 +206,11 @@ impl App {
     }
 
     fn clamp_selection(&mut self) {
-        let counts = [self.sandboxes.len(), self.snapshots.len()];
+        let counts = [
+            self.sandboxes.len(),
+            self.snapshots.len(),
+            self.events.len(),
+        ];
         for (sel, count) in self.selected.iter_mut().zip(counts) {
             *sel = (*sel).min(count.saturating_sub(1));
         }
@@ -211,9 +244,11 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('?') | KeyCode::F(1) => self.show_help = true,
             KeyCode::Char('p') | KeyCode::Char(' ') => self.paused = !self.paused,
-            KeyCode::Tab | KeyCode::BackTab => self.tab = self.tab.other(),
+            KeyCode::Tab => self.tab = self.tab.next(),
+            KeyCode::BackTab => self.tab = self.tab.prev(),
             KeyCode::Char('1') => self.tab = Tab::Sandboxes,
             KeyCode::Char('2') => self.tab = Tab::Snapshots,
+            KeyCode::Char('3') => self.tab = Tab::Events,
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::PageDown => self.move_selection(10),
@@ -257,6 +292,7 @@ mod tests {
             now_ms: 3_000,
             sandboxes: (0..n).map(|i| sandbox(&format!("sbx-{i}"))).collect(),
             snapshots: Vec::new(),
+            events: Vec::new(),
             warning: None,
         });
         app
@@ -280,6 +316,7 @@ mod tests {
             now_ms: 4_000,
             sandboxes: vec![sandbox("only")],
             snapshots: Vec::new(),
+            events: Vec::new(),
             warning: None,
         });
         assert_eq!(app.selected_index(), 0);

@@ -1,6 +1,6 @@
 //! Rendering for `fleet top`.
 
-use fleet_core::SandboxState;
+use fleet_core::{EventKind, SandboxState};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -187,7 +187,7 @@ fn render_footer(app: &App, frame: &mut Frame, area: Rect) {
     let line = match &app.error {
         Some(err) => Line::from(Span::styled(err.clone(), Style::default().fg(Color::Red))),
         None => Line::from(Span::styled(
-            "q quit  tab switch  ↑↓/jk move  g/G top/bottom  p pause  ? help",
+            "q quit  tab/1-3 switch  ↑↓/jk move  g/G top/bottom  p pause  ? help",
             Style::default().fg(Color::DarkGray),
         )),
     };
@@ -200,6 +200,10 @@ fn render_body(app: &App, frame: &mut Frame, area: Rect) {
     } else {
         Direction::Vertical
     };
+    if app.tab == Tab::Events {
+        render_event_table(app, frame, area);
+        return;
+    }
     let parts = Layout::default()
         .direction(direction)
         .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
@@ -213,6 +217,7 @@ fn render_body(app: &App, frame: &mut Frame, area: Rect) {
             render_snapshot_table(app, frame, parts[0]);
             render_snapshot_detail(app, frame, parts[1]);
         }
+        Tab::Events => {}
     }
 }
 
@@ -384,6 +389,54 @@ fn render_sandbox_detail(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+fn event_style(kind: EventKind) -> Style {
+    if kind == EventKind::SandboxFailed {
+        Style::default().fg(Color::Red)
+    } else if kind.is_alert() {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    }
+}
+
+fn render_event_table(app: &App, frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" activity (newest first) ");
+    if app.events.is_empty() {
+        if let Some(hint) = empty_hint(app, "activity yet") {
+            frame.render_widget(hint.block(block), area);
+        }
+        return;
+    }
+    let rows = app.events.iter().map(|e| {
+        Row::new(vec![
+            format!(
+                "{} ago",
+                format_duration_ms(app.now_ms.saturating_sub(e.at_ms))
+            ),
+            e.kind.to_string(),
+            clip(&e.subject, ID_COLUMN),
+            e.message.clone(),
+        ])
+        .style(event_style(e.kind))
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(10),
+            Constraint::Length(17),
+            Constraint::Length(ID_COLUMN as u16),
+            Constraint::Min(10),
+        ],
+    )
+    .header(header_row(&["WHEN", "EVENT", "SUBJECT", "DETAIL"]))
+    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .block(block);
+    let mut state = table_state(app.selected_index(), app.events.len());
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
 fn render_snapshot_table(app: &App, frame: &mut Frame, area: Rect) {
     let block = Block::default().borders(Borders::ALL).title(" snapshots ");
     if app.snapshots.is_empty() {
@@ -467,7 +520,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     };
     let text = vec![
         Line::from("q / Esc / Ctrl-C   quit"),
-        Line::from("Tab, 1, 2          switch view"),
+        Line::from("Tab, 1 2 3          switch view"),
         Line::from("↑ ↓ / j k          move selection"),
         Line::from("PgUp PgDn          move by 10"),
         Line::from("g / G, Home / End  first / last"),
@@ -496,7 +549,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
-    use crate::top::app::Frame as AppFrame;
+    use crate::top::app::{EventRow, Frame as AppFrame};
     use crate::top::metrics::VmUsage;
 
     fn row(id: &str, state: SandboxState, with_usage: bool) -> SandboxRow {
@@ -553,6 +606,24 @@ mod tests {
                 backend: "shim:libkrun".into(),
                 created_at_ms: 0,
             }],
+            events: vec![
+                EventRow {
+                    id: 2,
+                    at_ms: 60_000,
+                    kind: EventKind::SandboxReaped,
+                    subject: "sbx-stopped".into(),
+                    owner: "alice".into(),
+                    message: "idle for 600s".into(),
+                },
+                EventRow {
+                    id: 1,
+                    at_ms: 0,
+                    kind: EventKind::SandboxCreated,
+                    subject: "sbx-running".into(),
+                    owner: "alice".into(),
+                    message: "image alpine:3.20".into(),
+                },
+            ],
             warning: None,
         });
         app
@@ -575,6 +646,23 @@ mod tests {
         assert!(draw(&app, 120, 30).contains("snap-1"));
         app.show_help = true;
         assert!(draw(&app, 120, 30).contains("read-only"));
+    }
+
+    #[test]
+    fn renders_activity_tab_newest_first_with_reasons() {
+        let mut app = app();
+        app.tab = Tab::Events;
+        let screen = draw(&app, 120, 30);
+        let reaped = screen.find("sandbox_reaped").unwrap();
+        let created = screen.find("sandbox_created").unwrap();
+        assert!(
+            reaped < created,
+            "newest event should render first:\n{screen}"
+        );
+        assert!(screen.contains("idle for 600s"));
+        app.tab = Tab::Events;
+        app.apply(AppFrame::default());
+        assert!(draw(&app, 120, 30).contains("no activity yet"));
     }
 
     #[test]
