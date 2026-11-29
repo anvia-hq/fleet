@@ -47,10 +47,10 @@ Every tool returns one text block containing JSON. `isError: true` means the cal
 | `image_pull` | `reference` | Cache an OCI image. |
 | `sandbox_create` | `id?`, `image?`, `workspace_path?`, `workspace_mount?`, `egress_hosts?`, `secrets?`, `env?`, `ttl_ms?`, `idle_timeout_ms?`, `limits?` | Returns the sandbox record. No network unless `egress_hosts` is set. |
 | `sandbox_list` | none | Sandboxes owned by this session's owner. |
-| `sandbox_exec` | `sandbox_id`, `command` (argv array), `cwd?`, `env?`, `timeout_ms?` | Returns exit code, stdout, stderr. |
-| `fs_read` | `sandbox_id`, `path` | UTF-8, lossy for binary. |
-| `fs_write` | `sandbox_id`, `path`, `content` | Replaces the file. Max 512 KiB. |
-| `fs_list` | `sandbox_id`, `path?` | Defaults to `.`. |
+| `sandbox_exec` | `sandbox_id`, `command` (argv array), `cwd?`, `env?`, `timeout_ms?` | Returns `exit_code`, `stdout`, `stderr` (as text), `duration_ms`, `timed_out`. |
+| `fs_read` | `sandbox_id`, `path` | UTF-8, lossy for binary. Needs a sandbox created with `workspace_path`. |
+| `fs_write` | `sandbox_id`, `path`, `content` | Replaces the file. Max 512 KiB. Needs a sandbox created with `workspace_path`. |
+| `fs_list` | `sandbox_id`, `path?` | Defaults to `.`. Needs a sandbox created with `workspace_path`. |
 | `sandbox_diff` | `sandbox_id` | Changes versus the host workspace. |
 | `sandbox_export` | `sandbox_id`, `out_dir` | `out_dir` must be a new subdirectory of the workspace root. |
 | `sandbox_stop` | `sandbox_id` | Keeps state. |

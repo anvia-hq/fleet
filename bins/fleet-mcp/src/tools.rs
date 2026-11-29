@@ -107,7 +107,7 @@ fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "sandbox_exec",
-            description: "Run a command inside a running sandbox and return exit code, stdout, and stderr.",
+            description: "Run a command inside a running sandbox and return exit code, stdout, and stderr (as text).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -125,7 +125,7 @@ fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_read",
-            description: "Read a file from a sandbox (UTF-8, lossy for binary content).",
+            description: "Read a file from a sandbox (UTF-8, lossy for binary content). Requires a sandbox created with workspace_path.",
             schema: json!({
                 "type": "object",
                 "properties": { "sandbox_id": sandbox_id.clone(), "path": { "type": "string" } },
@@ -137,7 +137,7 @@ fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_write",
-            description: "Write a UTF-8 file inside a sandbox, replacing existing content.",
+            description: "Write a UTF-8 file inside a sandbox, replacing existing content. Requires a sandbox created with workspace_path.",
             schema: json!({
                 "type": "object",
                 "properties": { "sandbox_id": sandbox_id.clone(), "path": { "type": "string" }, "content": { "type": "string" } },
@@ -149,7 +149,7 @@ fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "fs_list",
-            description: "List directory entries inside a sandbox.",
+            description: "List directory entries inside a sandbox. Requires a sandbox created with workspace_path.",
             schema: json!({
                 "type": "object",
                 "properties": { "sandbox_id": sandbox_id.clone(), "path": { "type": "string", "description": "Directory path; defaults to '.'." } },
