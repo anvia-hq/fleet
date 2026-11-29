@@ -8,8 +8,8 @@ use fleet_proto::{
 
 use crate::{
     BackendAbiVersion, CoreError, EgressPolicy, ExecOutcome, ImageSummary, MemoryRestoreSpec,
-    MemorySnapshotRef, NetworkAttachment, SandboxConfig, SecretBinding, Snapshot,
-    SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
+    MemorySnapshotRef, NetworkAttachment, NewEvent, SandboxConfig, SandboxEvent, SecretBinding,
+    Snapshot, SnapshotDiskOutcome, VmCapabilities, VmHandle, WorkspaceDiff,
 };
 
 /// Callback sink invoked synchronously as each output chunk arrives during `exec_stream`.
@@ -223,4 +223,20 @@ pub trait NetworkDriver: Send + Sync {
 #[async_trait]
 pub trait SecretProvider: Send + Sync {
     async fn resolve_bindings(&self, names: &[String]) -> Result<Vec<SecretBinding>, CoreError>;
+}
+
+/// Append-only activity log port (ADR 0012). Recording is best-effort from the engine's point of
+/// view: a failing log must never fail the operation it describes.
+#[async_trait]
+pub trait EventLog: Send + Sync {
+    async fn record_event(&self, event: NewEvent) -> Result<(), CoreError>;
+
+    /// Returns up to `limit` most recent events (oldest first), optionally only those with an id
+    /// greater than `after_id` and only for `owner` when given.
+    async fn list_events(
+        &self,
+        owner: Option<&OwnerId>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SandboxEvent>, CoreError>;
 }
