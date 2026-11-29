@@ -9,9 +9,19 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 fleet-proto = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tokio-vsock = "0.7"
+
+[lints.rust]
+# Only the narrow Linux PID 1 mount/reap syscall adapter in `init.rs` uses `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use fleet_core::{
     BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ImageSummary,
     NetworkAttachment, NetworkDriver, SandboxConfig, SandboxRecord, SandboxSource, SandboxState,
-    Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, WorkspaceDiff,
+    Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
     WorkspaceMountMode,
 };
 use fleet_proto::{ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId};
@@ -167,12 +167,16 @@ impl FleetEngine {
 
         let requires_network =
             !matches!(config.egress, EgressPolicy::Disabled) || !config.secrets.is_empty();
+        let mut net_attachment: Option<NetworkAttachment> = None;
         if let Some(network) = &self.network {
             match network
                 .attach(&config.id, &config.egress, &config.secrets)
                 .await
             {
-                Ok(Some(attachment)) => apply_network_attachment(&mut runtime_config, &attachment),
+                Ok(Some(attachment)) => {
+                    apply_network_attachment(&mut runtime_config, &attachment);
+                    net_attachment = Some(attachment);
+                }
                 Ok(None) => {}
                 Err(err) => {
                     self.mark_create_failed(&mut entry).await;
@@ -185,6 +189,25 @@ impl FleetEngine {
                 "egress allowlist or secret bindings require a configured NetworkDriver".into(),
             ));
         }
+
+        let (ws_path, ws_ro) = match config.workspace_mount {
+            WorkspaceMountMode::CowFork => (entry.record.workspace_fork_path.clone(), false),
+            WorkspaceMountMode::ReadOnly => (config.workspace_path.clone(), true),
+            WorkspaceMountMode::ExplicitReadWrite => (config.workspace_path.clone(), false),
+        };
+        let host_proxy_addr = net_attachment.as_ref().map(|a| {
+            a.proxy_url
+                .strip_prefix("http://")
+                .unwrap_or(&a.proxy_url)
+                .to_string()
+        });
+        runtime_config.launch_spec = Some(VmLaunchSpec {
+            rootfs_path: entry.record.rootfs_path.clone(),
+            workspace_path: ws_path,
+            workspace_read_only: ws_ro,
+            host_proxy_addr,
+            ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
+        });
 
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
         entry.state_updated_at_ms = self.clock.now_ms();
@@ -907,7 +930,16 @@ fn apply_network_attachment(config: &mut SandboxConfig, attachment: &NetworkAtta
 
 async fn unlink_stale_socket(path: Option<&str>) {
     if let Some(sock) = path {
-        let _ = tokio::fs::remove_file(sock).await;
+        let sock_path = std::path::Path::new(sock);
+        let _ = tokio::fs::remove_file(sock_path).await;
+        // Also remove any sibling libkrun vsock/proxy/log files left behind on a crash.
+        for ext in ["vs", "px", "log"] {
+            let mut sibling = sock_path.to_path_buf();
+            sibling.set_extension(ext);
+            if sibling != sock_path {
+                let _ = tokio::fs::remove_file(sibling).await;
+            }
+        }
     }
 }
 

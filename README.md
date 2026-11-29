@@ -60,6 +60,32 @@ FLEET_API_TOKEN="dev-token" cargo run -p fleet-server -- \
   --allow-secret-env OPENAI_API_KEY
 ```
 
+## Real Hardware-Isolated MicroVMs (`libkrun` on Apple Silicon & Linux)
+
+```sh
+# 1. Install libkrun (macOS Apple Silicon via Homebrew)
+brew install libkrun
+
+# 2. Build the static Linux musl guest PID 1 agent (`target/guest/fleet-agent`)
+./scripts/build-guest-agent.sh
+
+# 3. Build & entitlement-sign `fleet-shim` with `libkrun` + `com.apple.security.hypervisor`
+./scripts/build-libkrun-macos.sh debug
+
+# 4. Pull an OCI image and boot a real air-gapped Linux microVM with CoW workspace + mediated egress
+cargo run -p fleet-cli -- image pull alpine:3.20 --json
+OPENAI_API_KEY="sk-host-only" cargo run -p fleet-cli -- \
+  --driver libkrun \
+  --shim-bin ./target/debug/fleet-shim \
+  --agent-bin ./target/guest/fleet-agent \
+  run \
+  --image alpine:3.20 \
+  --workspace-dir . \
+  --allow-host example.com \
+  --secret OPENAI_API_KEY=example.com \
+  -- /bin/sh -c 'uname -a && ls -la /workspace && wget -qO- http://example.com | head -n 5'
+```
+
 ## Verification
 
 ```sh

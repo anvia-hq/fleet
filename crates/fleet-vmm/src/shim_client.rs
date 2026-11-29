@@ -14,6 +14,10 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
 const SHIM_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const LIBKRUN_SHIM_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const SHIM_STOP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const GUEST_PROXY_URL: &str = "http://127.0.0.1:18080";
+const GUEST_CA_CERT_PATH: &str = "/etc/fleet/ca.pem";
 const SHIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_RPC_GRACE: Duration = Duration::from_secs(5);
@@ -187,7 +191,7 @@ impl ShimClient {
     }
 
     pub async fn stop(&self) -> Result<(), CoreError> {
-        timeout(SHIM_RPC_TIMEOUT, async {
+        timeout(SHIM_STOP_RPC_TIMEOUT, async {
             let mut stream = self.connect().await?;
             write_frame(&mut stream, &ShimRequest::Stop).await?;
             match read_frame::<_, ShimResponse>(&mut stream).await? {
@@ -225,6 +229,8 @@ pub struct ShimDriverConfig {
     pub shim_binary: PathBuf,
     pub run_dir: PathBuf,
     pub backend: String,
+    /// Optional static Linux `fleet-agent` binary staged into `<rootfs>/sbin/fleet-agent` for `libkrun`.
+    pub agent_binary: Option<PathBuf>,
 }
 
 impl ShimDriverConfig {
@@ -238,7 +244,14 @@ impl ShimDriverConfig {
             shim_binary: shim_binary.into(),
             run_dir: run_dir.into(),
             backend: backend.into(),
+            agent_binary: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_agent_binary(mut self, agent_binary: impl Into<PathBuf>) -> Self {
+        self.agent_binary = Some(agent_binary.into());
+        self
     }
 }
 
@@ -272,6 +285,39 @@ impl ShimVmDriver {
     }
 }
 
+/// Locates the static Linux `fleet-agent` binary strictly from an explicit path or locations
+/// anchored to `std::env::current_exe()` (never the untrusted process current working directory).
+#[must_use]
+pub fn resolve_agent_binary(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    let current = std::env::current_exe().ok()?;
+    let exe_dir = current.parent()?;
+    resolve_agent_binary_near_exe_dir(exe_dir)
+}
+
+fn resolve_agent_binary_near_exe_dir(exe_dir: &Path) -> Option<PathBuf> {
+    for candidate in [
+        "fleet-agent-linux",
+        "fleet-agent-linux-arm64",
+        "fleet-agent-linux-x86_64",
+    ] {
+        let path = exe_dir.join(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    // Dev build layout: `<repo>/target/{debug,release}/fleet` -> `<repo>/target/guest/fleet-agent`.
+    if let Some(target_dir) = exe_dir.parent() {
+        let dev_guest = target_dir.join("guest").join("fleet-agent");
+        if dev_guest.is_file() {
+            return Some(dev_guest);
+        }
+    }
+    None
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
@@ -279,6 +325,209 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+/// Safely stages a host file (such as static Linux `fleet-agent` or ephemeral CA PEM)
+/// into a sandbox's isolated CoW `rootfs_dir` without following any guest-controlled symlink.
+async fn stage_guest_file_safely(
+    rootfs_dir: &Path,
+    rel_dest: &str,
+    src_host_file: &Path,
+    mode: u32,
+) -> Result<(), CoreError> {
+    let rootfs = rootfs_dir.to_path_buf();
+    let rel = rel_dest.to_string();
+    let src = src_host_file.to_path_buf();
+
+    tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+        if !src.is_file() {
+            return Err(CoreError::Driver(format!(
+                "guest staging source '{}' does not exist or is not a regular file",
+                src.display()
+            )));
+        }
+        let canonical_root = std::fs::canonicalize(&rootfs).map_err(|err| {
+            CoreError::Driver(format!(
+                "failed canonicalizing guest rootfs '{}': {err}",
+                rootfs.display()
+            ))
+        })?;
+        let mut current = canonical_root.clone();
+        let mut parts: Vec<std::ffi::OsString> = Vec::new();
+        for comp in Path::new(&rel).components() {
+            match comp {
+                std::path::Component::Normal(p) => parts.push(p.to_os_string()),
+                _ => {
+                    return Err(CoreError::Driver(format!(
+                        "invalid guest staging relative path '{rel}'"
+                    )));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(CoreError::Driver("empty guest staging path".into()));
+        }
+        for dir_part in &parts[..parts.len() - 1] {
+            current.push(dir_part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // Replace guest symlink (e.g. Alpine `/sbin -> usr/sbin` is a real dir,
+                        // whereas Ubuntu `/sbin -> usr/sbin` may be a relative symlink inside rootfs).
+                        // Resolve strictly within `canonical_root`!
+                        let resolved = std::fs::canonicalize(&current).map_err(|err| {
+                            CoreError::Driver(format!(
+                                "failed resolving guest staging directory '{}': {err}",
+                                current.display()
+                            ))
+                        })?;
+                        if !resolved.starts_with(&canonical_root) || !resolved.is_dir() {
+                            return Err(CoreError::Driver(format!(
+                                "guest staging path '{}' escapes rootfs via symlink",
+                                current.display()
+                            )));
+                        }
+                        current = resolved;
+                    } else if !meta.is_dir() {
+                        return Err(CoreError::Driver(format!(
+                            "guest staging ancestor '{}' is not a directory",
+                            current.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&current).map_err(|e| {
+                        CoreError::Driver(format!(
+                            "failed creating guest dir '{}': {e}",
+                            current.display()
+                        ))
+                    })?;
+                }
+                Err(err) => {
+                    return Err(CoreError::Driver(format!(
+                        "failed inspecting guest dir '{}': {err}",
+                        current.display()
+                    )));
+                }
+            }
+        }
+
+        let target = current.join(&parts[parts.len() - 1]);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                std::fs::remove_file(&target).map_err(|err| {
+                    CoreError::Driver(format!(
+                        "failed removing existing guest file '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+            } else {
+                return Err(CoreError::Driver(format!(
+                    "guest staging target '{}' is not a regular file",
+                    target.display()
+                )));
+            }
+        }
+
+        std::fs::copy(&src, &target).map_err(|err| {
+            CoreError::Driver(format!(
+                "failed copying '{}' into guest rootfs '{}': {err}",
+                src.display(),
+                target.display()
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).map_err(
+                |err| {
+                    CoreError::Driver(format!(
+                        "failed setting mode {mode:o} on '{}': {err}",
+                        target.display()
+                    ))
+                },
+            )?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+
+        Ok(())
+    })
+    .await
+    .map_err(|err| CoreError::Driver(format!("guest staging task failed: {err}")))?
+}
+
+const MAX_DRAINED_STDERR_BYTES: usize = 4096;
+
+async fn drain_bounded_stderr(
+    mut stderr: tokio::process::ChildStderr,
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 512];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut guard) = buf.lock() {
+                    guard.extend_from_slice(&chunk[..n]);
+                    if guard.len() > MAX_DRAINED_STDERR_BYTES {
+                        let excess = guard.len() - MAX_DRAINED_STDERR_BYTES;
+                        guard.drain(..excess);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_drained_stderr(buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    let Ok(guard) = buf.lock() else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&guard).trim().to_string();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!(": {text}")
+    }
+}
+
+/// Gracefully signals the shim's process group (`SIGTERM`), then escalates to `SIGKILL`
+/// on the entire process group so `--enter-krun` children can never be orphaned.
+async fn terminate_shim_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                unix_kill_process_group(pgid, 15); // SIGTERM
+            }
+        }
+        if timeout(Duration::from_secs(1), child.wait()).await.is_ok() {
+            return;
+        }
+        if let Some(pid) = child.id() {
+            if let Ok(pgid) = i32::try_from(pid) {
+                unix_kill_process_group(pgid, 9); // SIGKILL
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = timeout(Duration::from_secs(1), child.wait()).await;
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn unix_kill_process_group(pgid: i32, sig: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pgid > 0 {
+        // SAFETY: Sending SIGTERM/SIGKILL to `-pgid` targets only the child process group
+        // created via `Command::process_group(0)`.
+        let _ = unsafe { kill(-pgid, sig) };
+    }
 }
 
 async fn ensure_private_run_dir(dir: &Path) -> Result<(), CoreError> {
@@ -352,11 +601,21 @@ impl VmDriver for ShimVmDriver {
             }
         }
 
+        let mut guest_env = config.env.clone();
+        let is_libkrun = self.config.backend == "libkrun";
+
         let mut cmd = Command::new(&self.config.shim_binary);
         // Strip inherited host environment so raw host secrets NEVER leak into `fleet-shim`
         // (`/proc/<pid>/environ`). Forward only minimal operational variables.
         cmd.env_clear();
-        for key in ["PATH", "RUST_LOG", "TMPDIR", "HOME"] {
+        for key in [
+            "PATH",
+            "RUST_LOG",
+            "TMPDIR",
+            "HOME",
+            "DYLD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH",
+        ] {
             if config.secrets.iter().any(|s| s.env_var == key) {
                 continue;
             }
@@ -377,7 +636,64 @@ impl VmDriver for ShimVmDriver {
             .arg("--guest-env-stdin")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
+
+        // Isolate `fleet-shim` in its own process group so timeout/error teardown terminates
+        // both the supervisor and any `--enter-krun` child without orphaning VMs.
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        if is_libkrun {
+            let launch = config.launch_spec.as_ref().ok_or_else(|| {
+                CoreError::Driver(
+                    "libkrun backend requires a prepared rootfs (configure StorageDriver and pull the image first)".into(),
+                )
+            })?;
+            let rootfs_str = launch.rootfs_path.as_deref().ok_or_else(|| {
+                CoreError::Driver("libkrun backend requires launch_spec.rootfs_path".into())
+            })?;
+            let rootfs_dir = PathBuf::from(rootfs_str);
+            let agent_bin = self.config.agent_binary.as_ref().ok_or_else(|| {
+                CoreError::Driver(
+                    "libkrun backend requires a static Linux fleet-agent binary (--agent-bin / FLEET_AGENT_BIN)".into(),
+                )
+            })?;
+            stage_guest_file_safely(&rootfs_dir, "sbin/fleet-agent", agent_bin, 0o755).await?;
+
+            if let Some(ca_host_path) = &launch.ca_cert_path {
+                stage_guest_file_safely(
+                    &rootfs_dir,
+                    "etc/fleet/ca.pem",
+                    Path::new(ca_host_path),
+                    0o644,
+                )
+                .await?;
+                for var in [
+                    "SSL_CERT_FILE",
+                    "NODE_EXTRA_CA_CERTS",
+                    "CARGO_HTTP_CAINFO",
+                    "REQUESTS_CA_BUNDLE",
+                    "CURL_CA_BUNDLE",
+                ] {
+                    guest_env.insert(var.into(), GUEST_CA_CERT_PATH.into());
+                }
+            }
+
+            if let Some(proxy_addr) = &launch.host_proxy_addr {
+                cmd.arg("--proxy-target").arg(proxy_addr);
+                for var in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+                    guest_env.insert(var.into(), GUEST_PROXY_URL.into());
+                }
+            }
+
+            cmd.arg("--rootfs").arg(&rootfs_dir);
+            if let Some(ws_path) = &launch.workspace_path {
+                cmd.arg("--workspace").arg(ws_path);
+                if launch.workspace_read_only {
+                    cmd.arg("--workspace-ro");
+                }
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             CoreError::Driver(format!(
@@ -385,13 +701,20 @@ impl VmDriver for ShimVmDriver {
                 self.config.shim_binary.display()
             ))
         })?;
+        // Drain shim stderr continuously into a bounded 4 KiB buffer so pipe writes never block.
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf_clone = std::sync::Arc::clone(&stderr_buf);
+            tokio::spawn(drain_bounded_stderr(stderr, buf_clone));
+        }
+
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
-            let env_json = serde_json::to_vec(&config.env).map_err(|err| {
+            let env_json = serde_json::to_vec(&guest_env).map_err(|err| {
                 CoreError::Driver(format!("failed serializing guest env for shim: {err}"))
             })?;
             if let Err(err) = stdin.write_all(&env_json).await {
-                let _ = child.kill().await;
+                terminate_shim_tree(&mut child).await;
                 return Err(CoreError::Driver(format!(
                     "failed piping guest env to fleet-shim: {err}"
                 )));
@@ -403,13 +726,20 @@ impl VmDriver for ShimVmDriver {
         })?;
 
         let client = ShimClient::new(&socket_path);
-        let deadline = Instant::now() + SHIM_READY_TIMEOUT;
+        let ready_timeout = if is_libkrun {
+            LIBKRUN_SHIM_READY_TIMEOUT
+        } else {
+            SHIM_READY_TIMEOUT
+        };
+        let deadline = Instant::now() + ready_timeout;
         loop {
             if let Some(status) = child.try_wait().map_err(|err| {
                 CoreError::Driver(format!("failed checking shim exit status: {err}"))
             })? {
+                sleep(Duration::from_millis(20)).await;
+                let stderr_msg = format_drained_stderr(&stderr_buf);
                 return Err(CoreError::Driver(format!(
-                    "fleet-shim exited prematurely with status {status}"
+                    "fleet-shim exited prematurely with status {status}{stderr_msg}"
                 )));
             }
 
@@ -423,7 +753,7 @@ impl VmDriver for ShimVmDriver {
                         control_socket: Some(socket_path.to_string_lossy().into_owned()),
                     });
                 }
-                let _ = child.kill().await;
+                terminate_shim_tree(&mut child).await;
                 return Err(CoreError::Driver(format!(
                     "shim socket '{}' belonged to unexpected process (pid={}, sandbox_id={})",
                     socket_path.display(),
@@ -433,9 +763,10 @@ impl VmDriver for ShimVmDriver {
             }
 
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
+                terminate_shim_tree(&mut child).await;
+                let stderr_msg = format_drained_stderr(&stderr_buf);
                 return Err(CoreError::Driver(format!(
-                    "timed out waiting for fleet-shim socket '{}'",
+                    "timed out waiting for fleet-shim socket '{}'{stderr_msg}",
                     socket_path.display()
                 )));
             }
@@ -510,6 +841,98 @@ mod tests {
         let long_id = SandboxId::new("a".repeat(64))?;
         let path = driver.socket_path(&long_id)?;
         assert!(path.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stage_guest_file_safely_blocks_escaping_symlinks_and_allows_in_rootfs_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("fleet-stage-test-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let rootfs = base.join("rootfs");
+        let outside = base.join("outside");
+        let src_bin = base.join("agent.bin");
+        std::fs::create_dir_all(rootfs.join("usr/sbin"))?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(&src_bin, b"elf-bytes")?;
+
+        // Normal file staging creates intermediate dirs and copies file.
+        stage_guest_file_safely(&rootfs, "etc/fleet/ca.pem", &src_bin, 0o644).await?;
+        assert_eq!(
+            std::fs::read(rootfs.join("etc/fleet/ca.pem"))?,
+            b"elf-bytes"
+        );
+
+        // Relative in-rootfs symlink (`sbin -> usr/sbin`, common in Debian/Ubuntu) is allowed safely.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("usr/sbin", rootfs.join("sbin"))?;
+            stage_guest_file_safely(&rootfs, "sbin/fleet-agent", &src_bin, 0o755).await?;
+            assert_eq!(
+                std::fs::read(rootfs.join("usr/sbin/fleet-agent"))?,
+                b"elf-bytes"
+            );
+
+            // Escaping symlink (`evil -> <outside>`) MUST be rejected!
+            std::os::unix::fs::symlink(&outside, rootfs.join("evil"))?;
+            assert!(
+                stage_guest_file_safely(&rootfs, "evil/escape", &src_bin, 0o644)
+                    .await
+                    .is_err()
+            );
+            assert!(!outside.join("escape").exists());
+
+            // Parent traversal (`../escape`) MUST be rejected!
+            assert!(
+                stage_guest_file_safely(&rootfs, "../escape", &src_bin, 0o644)
+                    .await
+                    .is_err()
+            );
+
+            // Symlink at leaf target must be unlinked (never followed onto host victim).
+            let victim = outside.join("victim.txt");
+            std::fs::write(&victim, b"untouched")?;
+            std::os::unix::fs::symlink(&victim, rootfs.join("etc/fleet/leaf-link"))?;
+            stage_guest_file_safely(&rootfs, "etc/fleet/leaf-link", &src_bin, 0o644).await?;
+            assert_eq!(std::fs::read(&victim)?, b"untouched");
+
+            // Directory at leaf target must fail cleanly.
+            std::fs::create_dir_all(rootfs.join("etc/fleet/adir"))?;
+            assert!(
+                stage_guest_file_safely(&rootfs, "etc/fleet/adir", &src_bin, 0o644)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_agent_binary_uses_exe_dir_not_untrusted_cwd()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = std::env::temp_dir().join(format!("fleet-agent-res-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let exe_dir = base.join("target/debug");
+        let guest_dir = base.join("target/guest");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::create_dir_all(&guest_dir)?;
+        assert_eq!(resolve_agent_binary_near_exe_dir(&exe_dir), None);
+
+        let guest_bin = guest_dir.join("fleet-agent");
+        std::fs::write(&guest_bin, b"elf")?;
+        assert_eq!(resolve_agent_binary_near_exe_dir(&exe_dir), Some(guest_bin));
         Ok(())
     }
 }

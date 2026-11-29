@@ -26,6 +26,22 @@ impl SandboxSource {
     }
 }
 
+/// Resolved host-side launch paths populated by `FleetEngine::create` right before
+/// invoking `VmDriver::start` (never persisted in SQLite or pooled in `WarmPool`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmLaunchSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub workspace_read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_proxy_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxConfig {
     pub id: SandboxId,
@@ -41,6 +57,8 @@ pub struct SandboxConfig {
     pub env: BTreeMap<String, String>,
     pub ttl_ms: u64,
     pub idle_timeout_ms: u64,
+    #[serde(skip)]
+    pub launch_spec: Option<VmLaunchSpec>,
 }
 
 impl SandboxConfig {
@@ -64,6 +82,7 @@ impl SandboxConfig {
             env: BTreeMap::new(),
             ttl_ms: DEFAULT_TTL_MS,
             idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+            launch_spec: None,
         }
     }
 

@@ -16,12 +16,13 @@ use fleet_proto::{
     WorkspaceId,
 };
 use fleet_storage::LocalStorageDriver;
-use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver};
+use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver, resolve_agent_binary};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliDriver {
     Shim,
+    Libkrun,
     Mock,
 }
 
@@ -61,9 +62,13 @@ struct Cli {
     #[arg(long, global = true, env = "FLEET_HOME")]
     data_dir: Option<PathBuf>,
 
-    /// Path to the `fleet-shim` binary (used when `--driver shim`).
+    /// Path to the `fleet-shim` binary (used when `--driver shim` or `--driver libkrun`).
     #[arg(long, global = true, env = "FLEET_SHIM_BIN")]
     shim_bin: Option<PathBuf>,
+
+    /// Path to static Linux `fleet-agent` binary staged into guest rootfs (`--driver libkrun`).
+    #[arg(long, global = true, env = "FLEET_AGENT_BIN")]
+    agent_bin: Option<PathBuf>,
 
     /// Runtime directory for per-VM shim Unix control sockets.
     #[arg(long, global = true, env = "FLEET_RUN_DIR")]
@@ -450,7 +455,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     // Handle read-only `info` without creating `data_dir`, `state.db`, or store directories.
     if matches!(cli.command, Command::Info) {
-        let vm_driver = build_vm_driver(cli.driver, cli.shim_bin, cli.run_dir)?;
+        let vm_driver = build_vm_driver(cli.driver, cli.shim_bin, cli.agent_bin, cli.run_dir)?;
         let info = InfoOutput {
             version: env!("CARGO_PKG_VERSION"),
             driver: vm_driver.name(),
@@ -479,6 +484,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         cli.driver,
         &data_dir,
         cli.shim_bin,
+        cli.agent_bin,
         cli.run_dir,
         vault.clone(),
     )?;
@@ -978,6 +984,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 fn build_vm_driver(
     driver: CliDriver,
     shim_bin: Option<PathBuf>,
+    agent_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
 ) -> Result<Arc<dyn VmDriver>, CoreError> {
     Ok(match driver {
@@ -989,6 +996,15 @@ fn build_vm_driver(
                 binary, dir, "mock",
             )))
         }
+        CliDriver::Libkrun => {
+            let binary = resolve_shim_binary(shim_bin)?;
+            let dir = run_dir.unwrap_or_else(default_run_dir);
+            let mut cfg = ShimDriverConfig::new(binary, dir, "libkrun");
+            if let Some(agent) = resolve_agent_binary(agent_bin) {
+                cfg = cfg.with_agent_binary(agent);
+            }
+            Arc::new(ShimVmDriver::new(cfg))
+        }
     })
 }
 
@@ -996,10 +1012,11 @@ fn build_engine(
     driver: CliDriver,
     data_dir: &std::path::Path,
     shim_bin: Option<PathBuf>,
+    agent_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
     vault: SecretVault,
 ) -> Result<FleetEngine, CoreError> {
-    let vm_driver = build_vm_driver(driver, shim_bin, run_dir)?;
+    let vm_driver = build_vm_driver(driver, shim_bin, agent_bin, run_dir)?;
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
     let network = Arc::new(HostNetworkDriver::new(vault, data_dir.join("certs")));

@@ -9,7 +9,7 @@ use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_net::{HostNetworkDriver, SecretVault};
 use fleet_server::{ServerConfig, ServerState, build_router};
 use fleet_storage::LocalStorageDriver;
-use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver};
+use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver, resolve_agent_binary};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -17,6 +17,7 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ServerDriver {
     Shim,
+    Libkrun,
     Mock,
 }
 
@@ -39,9 +40,13 @@ struct Args {
     #[arg(long, env = "FLEET_HOME")]
     data_dir: Option<PathBuf>,
 
-    /// Path to `fleet-shim` binary (used when `--driver shim`).
+    /// Path to `fleet-shim` binary (used when `--driver shim` or `--driver libkrun`).
     #[arg(long, env = "FLEET_SHIM_BIN")]
     shim_bin: Option<PathBuf>,
+
+    /// Path to static Linux `fleet-agent` binary staged into guest rootfs (`--driver libkrun`).
+    #[arg(long, env = "FLEET_AGENT_BIN")]
+    agent_bin: Option<PathBuf>,
 
     /// Runtime directory for per-VM shim Unix sockets.
     #[arg(long, env = "FLEET_RUN_DIR")]
@@ -101,6 +106,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(ShimVmDriver::new(ShimDriverConfig::new(
                 binary, run_dir, "mock",
             )))
+        }
+        ServerDriver::Libkrun => {
+            let binary = resolve_shim_binary(args.shim_bin)?;
+            let run_dir = args.run_dir.unwrap_or_else(default_run_dir);
+            let mut cfg = ShimDriverConfig::new(binary, run_dir, "libkrun");
+            if let Some(agent) = resolve_agent_binary(args.agent_bin) {
+                cfg = cfg.with_agent_binary(agent);
+            }
+            Arc::new(ShimVmDriver::new(cfg))
         }
     };
 

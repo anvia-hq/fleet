@@ -40,7 +40,8 @@
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           shellHook = ''
             echo "fleet dev shell — $(cargo --version)"
-            echo "check: cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test"
+            echo "check: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+            echo "libkrun: ./scripts/build-guest-agent.sh && ./scripts/build-libkrun-macos.sh debug"
           '';
         };
       });

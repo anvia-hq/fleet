@@ -25,6 +25,7 @@ pub struct AgentState {
     started_at: Instant,
     agent_version: &'static str,
     fs_root: Option<PathBuf>,
+    default_cwd: Option<PathBuf>,
 }
 
 impl Default for AgentState {
@@ -40,6 +41,7 @@ impl AgentState {
             started_at: Instant::now(),
             agent_version: env!("CARGO_PKG_VERSION"),
             fs_root: None,
+            default_cwd: None,
         }
     }
 
@@ -49,7 +51,14 @@ impl AgentState {
             started_at: Instant::now(),
             agent_version: env!("CARGO_PKG_VERSION"),
             fs_root: Some(root.into()),
+            default_cwd: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_default_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.default_cwd = Some(cwd.into());
+        self
     }
 
     #[must_use]
@@ -154,7 +163,7 @@ where
                 .await?;
             }
             AgentRequest::Exec(exec_req) => {
-                handle_exec(&mut stream, exec_req).await?;
+                handle_exec(&mut stream, exec_req, state.default_cwd.as_deref()).await?;
             }
             AgentRequest::FsRead { path } => {
                 let resp = handle_fs_read(state.fs_root.clone(), path).await;
@@ -509,9 +518,13 @@ async fn run_sync_fs() -> Result<(), String> {
             .into_iter()
             .find(|candidate| Path::new(candidate).exists())
             .unwrap_or("sync");
-        let status = std::process::Command::new(bin)
-            .status()
+        let mut child = std::process::Command::new(bin)
+            .spawn()
             .map_err(|err| format!("failed to run '{bin}': {err}"))?;
+        let _pid_guard = crate::init::OwnedPidGuard::track(child.id());
+        let status = child
+            .wait()
+            .map_err(|err| format!("failed waiting for '{bin}': {err}"))?;
         if status.success() {
             Ok(())
         } else {
@@ -526,7 +539,11 @@ async fn run_sync_fs() -> Result<(), String> {
     }
 }
 
-async fn handle_exec<W>(writer: &mut W, req: ExecRequest) -> Result<(), ProtoError>
+async fn handle_exec<W>(
+    writer: &mut W,
+    req: ExecRequest,
+    default_cwd: Option<&Path>,
+) -> Result<(), ProtoError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -555,6 +572,10 @@ where
 
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
+    } else if let Some(default_dir) = default_cwd {
+        if default_dir.is_dir() {
+            cmd.current_dir(default_dir);
+        }
     }
     if !req.env.is_empty() {
         cmd.envs(&req.env);
@@ -574,6 +595,7 @@ where
             return Ok(());
         }
     };
+    let _pid_guard = child.id().map(crate::init::OwnedPidGuard::track);
 
     let (tx, mut rx) = mpsc::channel::<ExecOutputChunk>(STREAM_CHANNEL_CAPACITY);
 

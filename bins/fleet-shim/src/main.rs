@@ -1,18 +1,39 @@
-use std::path::PathBuf;
+mod proxy_bridge;
+mod supervisor;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use fleet_core::{ResourceLimits, SandboxConfig, SandboxSource, VmDriver, VmHandle};
 use fleet_proto::codec::{read_frame, write_frame};
 use fleet_proto::{
-    ExecOutputChunk, ExecResult, OutputStream, OwnerId, PROTOCOL_VERSION, ProtoError,
-    ProtoErrorCode, SandboxId, ShimRequest, ShimResponse, WorkspaceId,
+    AgentRequest, AgentResponse, ExecOutputChunk, ExecResult, OutputStream, OwnerId,
+    PROTOCOL_VERSION, ProtoError, ProtoErrorCode, SandboxId, ShimRequest, ShimResponse,
+    WorkspaceId,
 };
 use fleet_vmm::MockVmDriver;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
-use tokio::sync::watch;
-use tracing::{error, info};
+use tokio::sync::{Semaphore, watch};
+use tokio::time::timeout;
+use tracing::{error, info, warn};
+
+use crate::supervisor::{
+    LibkrunSupervisorConfig, bind_private_unix_listener, connect_agent_session,
+    prepare_socket_path, start_libkrun_vm, validate_unix_socket_path_len,
+};
+
+const MAX_GUEST_ENV_JSON_BYTES: u64 = 64 * 1024;
+const MAX_CONCURRENT_CONTROL_CONNS: usize = 64;
+const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_GUEST_EXEC_TIMEOUT: Duration = Duration::from_secs(65);
+const EXEC_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+const MAX_EXEC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+#[cfg(feature = "libkrun")]
+const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DriverKind {
@@ -51,23 +72,59 @@ struct Args {
     #[arg(long)]
     rootfs: Option<PathBuf>,
 
-    /// Separate guest vsock Unix socket path (required when `--driver libkrun`).
+    /// Optional host directory exposed into the microVM via `virtiofs` tag `workspace`.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Expose `workspace` `virtiofs` share as read-only inside the guest.
+    #[arg(long)]
+    workspace_ro: bool,
+
+    /// Separate guest control vsock Unix socket path (internal/override for `--driver libkrun`).
     #[arg(long)]
     vsock_socket: Option<PathBuf>,
 
     #[arg(long, default_value_t = 5000)]
     vsock_port: u32,
 
+    /// Host `fleet-net` loopback proxy address (`127.0.0.1:<port>`) bridged over vsock to the guest.
+    #[arg(long)]
+    proxy_target: Option<String>,
+
+    /// Separate guest proxy vsock Unix socket path (internal for `--enter-krun`).
+    #[arg(long)]
+    proxy_vsock_socket: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 5001)]
+    proxy_vsock_port: u32,
+
+    /// Optional console log output file for the `libkrun` guest kernel/init.
+    #[arg(long)]
+    console_log: Option<PathBuf>,
+
     /// Read initial sandbox guest environment map (JSON `BTreeMap<String, String>`) from stdin.
     #[arg(long)]
     guest_env_stdin: bool,
+
+    /// Internal mode: immediately invoke `krun_start_enter` without starting a Tokio runtime.
+    #[arg(long, hide = true)]
+    enter_krun: bool,
 }
 
-struct MockShimState {
+enum ShimBackend {
+    Mock {
+        driver: MockVmDriver,
+        handle: VmHandle,
+    },
+    Libkrun {
+        vsock_socket: PathBuf,
+    },
+}
+
+struct ShimState {
     sandbox_id: SandboxId,
     driver_label: &'static str,
-    driver: MockVmDriver,
-    handle: VmHandle,
+    backend: ShimBackend,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,23 +137,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let guest_env = if args.guest_env_stdin {
+        read_guest_env_stdin()?
+    } else {
+        BTreeMap::new()
+    };
 
-    // Keep `libkrun` free of pre-spawned Tokio worker threads before `krun_start_enter`.
+    // Keep `--enter-krun` completely free of pre-spawned Tokio worker threads before `krun_start_enter`.
+    if args.enter_krun {
+        return run_libkrun_child(&args, guest_env);
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
     match args.driver {
-        DriverKind::Mock => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(run_mock_shim(args))
-        }
-        DriverKind::Libkrun => run_libkrun_shim(&args),
+        DriverKind::Mock => runtime.block_on(run_mock_shim(args, guest_env)),
+        DriverKind::Libkrun => runtime.block_on(run_libkrun_shim(args, guest_env)),
     }
 }
 
-const MAX_GUEST_ENV_JSON_BYTES: u64 = 64 * 1024;
-
-fn read_guest_env_stdin()
--> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+fn read_guest_env_stdin() -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
     use std::io::Read;
 
     let mut raw = Vec::new();
@@ -107,20 +169,17 @@ fn read_guest_env_stdin()
         return Err("guest env JSON on stdin exceeds 64 KiB limit".into());
     }
     if raw.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
+        return Ok(BTreeMap::new());
     }
     Ok(serde_json::from_slice(&raw)?)
 }
 
-async fn run_mock_shim(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = args.socket.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    match tokio::fs::remove_file(&args.socket).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+async fn run_mock_shim(
+    args: Args,
+    guest_env: BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_unix_socket_path_len(&args.socket)?;
+    prepare_socket_path(&args.socket).await?;
 
     let driver = MockVmDriver::new();
     let mut cfg = SandboxConfig::new(
@@ -136,112 +195,208 @@ async fn run_mock_shim(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         memory_mib: args.memory_mib,
         ..ResourceLimits::default()
     };
-    if args.guest_env_stdin {
-        cfg.env = read_guest_env_stdin()?;
-    }
+    cfg.env = guest_env;
     let handle = driver.start(&cfg).await?;
 
-    let listener = UnixListener::bind(&args.socket)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-
-    let state = Arc::new(MockShimState {
+    let listener = bind_private_unix_listener(&args.socket).await?;
+    let state = Arc::new(ShimState {
         sandbox_id: args.sandbox_id.clone(),
         driver_label: args.driver.as_str(),
-        driver,
-        handle,
+        backend: ShimBackend::Mock { driver, handle },
     });
 
     info!(
         sandbox_id = %args.sandbox_id,
         socket = %args.socket.display(),
         pid = std::process::id(),
-        "fleet-shim ready"
+        "fleet-shim ready (mock)"
     );
 
-    let result = serve_control_loop(listener, Arc::clone(&state)).await;
-    let _ = state.driver.stop(&state.handle).await;
+    let (vm_stopped_tx, vm_stopped_rx) = watch::channel(false);
+    let (result, stop_ack_handles) =
+        serve_control_loop(listener, Arc::clone(&state), None, vm_stopped_rx).await;
+
+    if let ShimBackend::Mock { driver, handle } = &state.backend {
+        let _ = driver.stop(handle).await;
+    }
     let _ = tokio::fs::remove_file(&args.socket).await;
+
+    // Notify waiting Stop RPC handlers AFTER backend stop & socket cleanup finished.
+    let _ = vm_stopped_tx.send(true);
+    for handle in stop_ack_handles {
+        let _ = timeout(Duration::from_secs(1), handle).await;
+    }
+
+    result
+}
+
+async fn run_libkrun_shim(
+    args: Args,
+    guest_env: BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rootfs = args
+        .rootfs
+        .ok_or("--rootfs is required when --driver=libkrun")?;
+
+    let (listener, mut vm) = start_libkrun_vm(LibkrunSupervisorConfig {
+        sandbox_id: args.sandbox_id.clone(),
+        socket: args.socket.clone(),
+        vcpus: args.vcpus,
+        memory_mib: args.memory_mib,
+        rootfs,
+        workspace: args.workspace,
+        workspace_ro: args.workspace_ro,
+        vsock_socket: args.vsock_socket,
+        vsock_port: args.vsock_port,
+        proxy_target: args.proxy_target,
+        proxy_vsock_port: args.proxy_vsock_port,
+        console_log: args.console_log,
+        guest_env,
+    })
+    .await?;
+
+    let state = Arc::new(ShimState {
+        sandbox_id: args.sandbox_id.clone(),
+        driver_label: args.driver.as_str(),
+        backend: ShimBackend::Libkrun {
+            vsock_socket: vm.vsock_socket.clone(),
+        },
+    });
+
+    let (vm_stopped_tx, vm_stopped_rx) = watch::channel(false);
+    let (result, stop_ack_handles) = serve_control_loop(
+        listener,
+        Arc::clone(&state),
+        Some(&mut vm.child),
+        vm_stopped_rx,
+    )
+    .await;
+
+    // Stop microVM + kill fallback + clean up sockets/logs BEFORE sending StopAck!
+    vm.shutdown_and_cleanup(&args.socket).await;
+    let _ = vm_stopped_tx.send(true);
+    for handle in stop_ack_handles {
+        let _ = timeout(Duration::from_secs(1), handle).await;
+    }
 
     result
 }
 
 async fn serve_control_loop(
     listener: UnixListener,
-    state: Arc<MockShimState>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    state: Arc<ShimState>,
+    mut child: Option<&mut tokio::process::Child>,
+    vm_stopped_rx: watch::Receiver<bool>,
+) -> (
+    Result<(), Box<dyn std::error::Error>>,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CONNS));
+    let mut stop_ack_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => s,
+        Err(err) => return (Err(err.into()), stop_ack_handles),
+    };
 
     loop {
+        let child_exit_fut = async {
+            if let Some(c) = child.as_deref_mut() {
+                let _ = c.wait().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
         #[cfg(unix)]
         let accept_res = tokio::select! {
             res = listener.accept() => res,
+            _ = child_exit_fut => {
+                info!(sandbox_id = %state.sandbox_id, "libkrun child exited; stopping shim");
+                return (Ok(()), stop_ack_handles);
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    return Ok(());
+                    return (Ok(()), stop_ack_handles);
                 }
                 continue;
             }
             _ = tokio::signal::ctrl_c() => {
                 info!(sandbox_id = %state.sandbox_id, "shim received SIGINT");
-                return Ok(());
+                return (Ok(()), stop_ack_handles);
             }
             _ = sigterm.recv() => {
                 info!(sandbox_id = %state.sandbox_id, "shim received SIGTERM");
-                return Ok(());
+                return (Ok(()), stop_ack_handles);
             }
         };
 
         #[cfg(not(unix))]
         let accept_res = tokio::select! {
             res = listener.accept() => res,
+            _ = child_exit_fut => {
+                return (Ok(()), stop_ack_handles);
+            }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    return Ok(());
+                    return (Ok(()), stop_ack_handles);
                 }
                 continue;
             }
             _ = tokio::signal::ctrl_c() => {
-                return Ok(());
+                return (Ok(()), stop_ack_handles);
             }
         };
 
         match accept_res {
             Ok((stream, _)) => {
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    warn!(sandbox_id = %state.sandbox_id, "shim control connection limit reached");
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 let shutdown_tx = shutdown_tx.clone();
-                tokio::spawn(async move {
-                    match handle_control_connection(stream, &state).await {
-                        Ok(true) => {
-                            let _ = shutdown_tx.send(true);
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            error!(
-                                sandbox_id = %state.sandbox_id,
-                                error = %err,
-                                "control connection error"
-                            );
-                        }
+                let conn_shut_rx = shutdown_rx.clone();
+                let vm_stopped = vm_stopped_rx.clone();
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_control_connection(
+                        stream,
+                        &state,
+                        shutdown_tx,
+                        conn_shut_rx,
+                        vm_stopped,
+                    )
+                    .await
+                    {
+                        error!(
+                            sandbox_id = %state.sandbox_id,
+                            error = %err,
+                            "control connection error"
+                        );
                     }
                 });
+                stop_ack_handles.retain(|h| !h.is_finished());
+                stop_ack_handles.push(handle);
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                warn!(error = %err, "transient shim control accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
 
-/// Handles one control connection. Returns `Ok(true)` if `ShimRequest::Stop` was requested.
 async fn handle_control_connection<S>(
     mut stream: S,
-    state: &MockShimState,
-) -> Result<bool, ProtoError>
+    state: &ShimState,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    mut vm_stopped_rx: watch::Receiver<bool>,
+) -> Result<(), ProtoError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -259,102 +414,347 @@ where
                 )
                 .await?;
             }
-            ShimRequest::Exec(exec_req) => {
-                match state.driver.exec(&state.handle, &exec_req).await {
-                    Ok(outcome) => {
-                        if !outcome.stdout.is_empty() {
+            ShimRequest::Exec(exec_req) => match &state.backend {
+                ShimBackend::Mock { driver, handle } => {
+                    match driver.exec(handle, &exec_req).await {
+                        Ok(outcome) => {
+                            if !outcome.stdout.is_empty() {
+                                write_frame(
+                                    &mut stream,
+                                    &ShimResponse::ExecStream(ExecOutputChunk {
+                                        stream: OutputStream::Stdout,
+                                        data: outcome.stdout,
+                                    }),
+                                )
+                                .await?;
+                            }
+                            if !outcome.stderr.is_empty() {
+                                write_frame(
+                                    &mut stream,
+                                    &ShimResponse::ExecStream(ExecOutputChunk {
+                                        stream: OutputStream::Stderr,
+                                        data: outcome.stderr,
+                                    }),
+                                )
+                                .await?;
+                            }
                             write_frame(
                                 &mut stream,
-                                &ShimResponse::ExecStream(ExecOutputChunk {
-                                    stream: OutputStream::Stdout,
-                                    data: outcome.stdout,
+                                &ShimResponse::ExecDone(ExecResult {
+                                    exit_code: outcome.exit_code,
+                                    duration_ms: outcome.duration_ms,
+                                    timed_out: outcome.timed_out,
                                 }),
                             )
                             .await?;
                         }
-                        if !outcome.stderr.is_empty() {
+                        Err(err) => {
                             write_frame(
                                 &mut stream,
-                                &ShimResponse::ExecStream(ExecOutputChunk {
-                                    stream: OutputStream::Stderr,
-                                    data: outcome.stderr,
-                                }),
+                                &ShimResponse::Error {
+                                    code: ProtoErrorCode::ExecFailed,
+                                    message: err.to_string(),
+                                },
                             )
                             .await?;
                         }
-                        write_frame(
-                            &mut stream,
-                            &ShimResponse::ExecDone(ExecResult {
-                                exit_code: outcome.exit_code,
-                                duration_ms: outcome.duration_ms,
-                                timed_out: outcome.timed_out,
-                            }),
-                        )
-                        .await?;
                     }
+                }
+                ShimBackend::Libkrun { vsock_socket } => {
+                    forward_exec_to_guest(&mut stream, vsock_socket, exec_req, shutdown_rx.clone())
+                        .await?;
+                }
+            },
+            ShimRequest::SyncFs => match &state.backend {
+                ShimBackend::Mock { driver, handle } => match driver.sync_fs(handle).await {
+                    Ok(()) => write_frame(&mut stream, &ShimResponse::SyncFsOk).await?,
                     Err(err) => {
                         write_frame(
                             &mut stream,
                             &ShimResponse::Error {
-                                code: ProtoErrorCode::ExecFailed,
+                                code: ProtoErrorCode::Internal,
                                 message: err.to_string(),
                             },
                         )
                         .await?;
                     }
-                }
-            }
-            ShimRequest::SyncFs => match state.driver.sync_fs(&state.handle).await {
-                Ok(()) => write_frame(&mut stream, &ShimResponse::SyncFsOk).await?,
-                Err(err) => {
-                    write_frame(
-                        &mut stream,
-                        &ShimResponse::Error {
-                            code: ProtoErrorCode::Internal,
-                            message: err.to_string(),
-                        },
-                    )
-                    .await?;
+                },
+                ShimBackend::Libkrun { vsock_socket } => {
+                    forward_sync_to_guest(&mut stream, vsock_socket).await?;
                 }
             },
             ShimRequest::Stop => {
+                // Trigger supervisor shutdown and wait until VM child + sockets are torn down
+                // BEFORE returning `StopAck` so callers never race with live virtiofs/sockets.
+                let _ = shutdown_tx.send(true);
+                while !*vm_stopped_rx.borrow() {
+                    if vm_stopped_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
                 write_frame(&mut stream, &ShimResponse::StopAck).await?;
-                return Ok(true);
+                return Ok(());
             }
         }
     }
 
-    Ok(false)
+    Ok(())
+}
+
+async fn forward_exec_to_guest<S>(
+    client: &mut S,
+    vsock_socket: &Path,
+    exec_req: fleet_proto::ExecRequest,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProtoError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let exec_budget = match exec_req.timeout_ms {
+        Some(ms) => {
+            Duration::from_millis(ms.min(MAX_EXEC_TIMEOUT_MS)).saturating_add(EXEC_TIMEOUT_GRACE)
+        }
+        None => DEFAULT_GUEST_EXEC_TIMEOUT,
+    };
+
+    let mut guest = match connect_agent_session(vsock_socket).await {
+        Ok(s) => s,
+        Err(err) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("failed connecting to guest fleet-agent: {err}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if let Err(err) = timeout(
+        GUEST_SYNC_TIMEOUT,
+        write_frame(&mut guest, &AgentRequest::Exec(exec_req)),
+    )
+    .await
+    {
+        write_frame(
+            client,
+            &ShimResponse::Error {
+                code: ProtoErrorCode::Internal,
+                message: format!("timed out sending exec to guest: {err}"),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let deadline = tokio::time::Instant::now() + exec_budget;
+    loop {
+        if *shutdown_rx.borrow() {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "sandbox is shutting down".into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let frame_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                write_frame(
+                    client,
+                    &ShimResponse::Error {
+                        code: ProtoErrorCode::Internal,
+                        message: "sandbox is shutting down".into(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            res = tokio::time::timeout_at(deadline, read_frame::<_, AgentResponse>(&mut guest)) => res,
+        };
+
+        match frame_res {
+            Ok(Ok(Some(AgentResponse::ExecStream(chunk)))) => {
+                write_frame(client, &ShimResponse::ExecStream(chunk)).await?;
+            }
+            Ok(Ok(Some(AgentResponse::ExecDone(res)))) => {
+                write_frame(client, &ShimResponse::ExecDone(res)).await?;
+                return Ok(());
+            }
+            Ok(Ok(Some(AgentResponse::Error { code, message }))) => {
+                write_frame(client, &ShimResponse::Error { code, message }).await?;
+                return Ok(());
+            }
+            Ok(Ok(other)) => {
+                write_frame(
+                    client,
+                    &ShimResponse::Error {
+                        code: ProtoErrorCode::Internal,
+                        message: format!("unexpected guest exec frame: {other:?}"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(err)) => {
+                write_frame(
+                    client,
+                    &ShimResponse::Error {
+                        code: ProtoErrorCode::Internal,
+                        message: format!("guest exec stream error: {err}"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(_) => {
+                write_frame(
+                    client,
+                    &ShimResponse::Error {
+                        code: ProtoErrorCode::ExecFailed,
+                        message: "guest exec stream timed out".into(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn forward_sync_to_guest<S>(client: &mut S, vsock_socket: &Path) -> Result<(), ProtoError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut guest = match connect_agent_session(vsock_socket).await {
+        Ok(s) => s,
+        Err(err) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("failed connecting to guest fleet-agent: {err}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let resp = timeout(GUEST_SYNC_TIMEOUT, async {
+        write_frame(&mut guest, &AgentRequest::SyncFs).await?;
+        read_frame::<_, AgentResponse>(&mut guest).await
+    })
+    .await;
+
+    match resp {
+        Ok(Ok(Some(AgentResponse::SyncFsOk))) => {
+            write_frame(client, &ShimResponse::SyncFsOk).await?
+        }
+        Ok(Ok(Some(AgentResponse::Error { code, message }))) => {
+            write_frame(client, &ShimResponse::Error { code, message }).await?;
+        }
+        Ok(Ok(other)) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("unexpected guest sync_fs frame: {other:?}"),
+                },
+            )
+            .await?;
+        }
+        Ok(Err(err)) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("guest sync_fs error: {err}"),
+                },
+            )
+            .await?;
+        }
+        Err(_) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "guest sync_fs timed out".into(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "libkrun")]
-fn run_libkrun_shim(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+fn run_libkrun_child(
+    args: &Args,
+    mut guest_env: BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let rootfs_path = args
         .rootfs
         .clone()
-        .ok_or("--rootfs is required when --driver=libkrun")?;
+        .ok_or("--rootfs is required when --enter-krun")?;
     let vsock_socket = args
         .vsock_socket
         .clone()
-        .ok_or("--vsock-socket is required when --driver=libkrun")?;
+        .ok_or("--vsock-socket is required when --enter-krun")?;
     if vsock_socket == args.socket {
         return Err("--vsock-socket must differ from --socket to avoid protocol collision".into());
     }
+
+    guest_env
+        .entry("PATH".to_string())
+        .or_insert_with(|| DEFAULT_GUEST_PATH.to_string());
+    let init_env: Vec<String> = guest_env
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+
+    let mut init_args = vec!["--vsock-port".to_string(), args.vsock_port.to_string()];
+    if args.workspace.is_some() {
+        init_args.push("--workspace-tag".to_string());
+        init_args.push("workspace".to_string());
+    }
+    if args.proxy_vsock_socket.is_some() {
+        init_args.push("--proxy-vsock-port".to_string());
+        init_args.push(args.proxy_vsock_port.to_string());
+    }
+
     let spec = fleet_vmm::libkrun::LibkrunVmSpec {
         vcpus: args.vcpus,
         memory_mib: args.memory_mib,
         rootfs_path,
+        workspace_path: args.workspace.clone(),
+        workspace_read_only: args.workspace_ro,
         init_binary: "/sbin/fleet-agent".to_string(),
-        init_args: vec![],
+        init_args,
+        init_env,
         vsock_port: args.vsock_port,
         vsock_unix_socket: vsock_socket,
+        proxy_vsock_port: args
+            .proxy_vsock_socket
+            .as_ref()
+            .map(|_| args.proxy_vsock_port),
+        proxy_vsock_unix_socket: args.proxy_vsock_socket.clone(),
+        console_log_path: args.console_log.clone(),
     };
     fleet_vmm::libkrun::enter_vm(&spec)?;
     Ok(())
 }
 
 #[cfg(not(feature = "libkrun"))]
-fn run_libkrun_shim(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+fn run_libkrun_child(
+    _args: &Args,
+    _guest_env: BTreeMap<String, String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     Err(
         "fleet-shim was built without the 'libkrun' feature; rebuild with `--features libkrun`"
             .into(),
