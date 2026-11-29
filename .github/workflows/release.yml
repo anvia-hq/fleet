@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. 0.1.0)"
+        description: "Archive version label (defaults to the Cargo.toml workspace version)"
         required: false
-        default: "0.1.0"
+        default: ""
 
 permissions:
   contents: read
@@ -18,8 +18,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-version:
+    name: Check Release Version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml workspace version
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/check-release-version.sh "${RELEASE_TAG}"
+
   build-guest-agent:
     name: Build Static Guest Agent (${{ matrix.guest_arch }})
+    needs: check-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -104,7 +115,7 @@ jobs:
 
       - name: Package release archive
         env:
-          FLEET_VERSION: ${{ inputs.version || github.ref_name }}
+          FLEET_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
           FLEET_GUEST_ARCH: ${{ matrix.guest_arch }}
         run: ./scripts/package-release.sh release
 
