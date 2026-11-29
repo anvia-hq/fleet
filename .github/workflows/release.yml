@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-guest-agent:
+    name: Build Static Guest Agent (${{ matrix.guest_arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - guest_arch: x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-musl
+          - guest_arch: arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools file
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-guest-${{ matrix.guest_arch }}
+      - name: Build static Linux fleet-agent
+        env:
+          FLEET_GUEST_ARCH: ${{ matrix.guest_arch }}
+        run: ./scripts/build-guest-agent.sh
+      - name: Upload guest agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-agent-${{ matrix.guest_arch }}
+          path: target/guest/fleet-agent
+          if-no-files-found: error
+
+  package:
+    name: Package (${{ matrix.label }})
+    needs: build-guest-agent
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+            guest_arch: x86_64
+            libkrun: false
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            guest_arch: arm64
+            libkrun: false
+          - label: darwin-arm64
+            os: macos-15
+            guest_arch: arm64
+            libkrun: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
+
+      - name: Download static Linux fleet-agent
+        uses: actions/download-artifact@v4
+        with:
+          name: fleet-agent-${{ matrix.guest_arch }}
+          path: target/guest
+
+      - name: Ensure guest agent is executable
+        run: chmod 0755 target/guest/fleet-agent
+
+      - name: Install libkrun on macOS
+        if: runner.os == 'macOS' && matrix.libkrun
+        run: brew install libkrun
+
+      - name: Build release host binaries (macOS with libkrun)
+        if: runner.os == 'macOS' && matrix.libkrun
+        run: |
+          cargo build --release -p fleet-cli -p fleet-server
+          ./scripts/build-libkrun-macos.sh release
+
+      - name: Build release host binaries (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --release -p fleet-cli -p fleet-shim -p fleet-server
+
+      - name: Package release archive
+        env:
+          FLEET_VERSION: ${{ inputs.version || github.ref_name }}
+          FLEET_GUEST_ARCH: ${{ matrix.guest_arch }}
+        run: ./scripts/package-release.sh release
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.label }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist-all
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd dist-all
+          cat -- *.sha256 > SHA256SUMS
+          test -s SHA256SUMS
+          cat SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --generate-notes \
+            -- "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/SHA256SUMS

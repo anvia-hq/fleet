@@ -462,11 +462,18 @@ pub fn resolve_agent_binary(explicit: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 fn resolve_agent_binary_near_exe_dir(exe_dir: &Path) -> Option<PathBuf> {
-    for candidate in [
-        "fleet-agent-linux",
+    #[cfg(target_arch = "aarch64")]
+    const CANDIDATES: &[&str] = &[
         "fleet-agent-linux-arm64",
-        "fleet-agent-linux-x86_64",
-    ] {
+        "fleet-agent-linux-aarch64",
+        "fleet-agent-linux",
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const CANDIDATES: &[&str] = &["fleet-agent-linux-x86_64", "fleet-agent-linux"];
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const CANDIDATES: &[&str] = &["fleet-agent-linux"];
+
+    for candidate in CANDIDATES {
         let path = exe_dir.join(candidate);
         if path.is_file() {
             return Some(path);
@@ -1212,7 +1219,35 @@ mod tests {
 
         let guest_bin = guest_dir.join("fleet-agent");
         std::fs::write(&guest_bin, b"elf")?;
-        assert_eq!(resolve_agent_binary_near_exe_dir(&exe_dir), Some(guest_bin));
+        assert_eq!(
+            resolve_agent_binary_near_exe_dir(&exe_dir),
+            Some(guest_bin.clone())
+        );
+
+        // Foreign-arch binaries next to the executable must be ignored in favor of
+        // matching-arch (or dev fallback) candidates.
+        #[cfg(target_arch = "aarch64")]
+        let (foreign_name, native_name) = ("fleet-agent-linux-x86_64", "fleet-agent-linux-arm64");
+        #[cfg(target_arch = "x86_64")]
+        let (foreign_name, native_name) = ("fleet-agent-linux-arm64", "fleet-agent-linux-x86_64");
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            std::fs::write(exe_dir.join(foreign_name), b"foreign")?;
+            assert_eq!(
+                resolve_agent_binary_near_exe_dir(&exe_dir),
+                Some(guest_bin),
+                "foreign-arch agent binary must not be selected"
+            );
+
+            let native_bin = exe_dir.join(native_name);
+            std::fs::write(&native_bin, b"native")?;
+            assert_eq!(
+                resolve_agent_binary_near_exe_dir(&exe_dir),
+                Some(native_bin),
+                "matching-arch agent binary next to exe must take precedence"
+            );
+        }
         Ok(())
     }
 }

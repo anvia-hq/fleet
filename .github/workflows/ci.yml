@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt-and-clippy:
+    name: Format, Clippy & Shell Lint (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check shell scripts
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          test "${#scripts[@]}" -gt 0
+          command -v shellcheck >/dev/null 2>&1
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+            shellcheck "$script"
+          done
+
+  test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build workspace
+        run: cargo build --workspace
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  msrv:
+    name: MSRV Check (Rust 1.85.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.85.0
+      - name: Verify MSRV check
+        run: cargo check --workspace --all-targets
+
+  guest-agent-musl:
+    name: Static Guest Agent (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools file
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: guest-${{ matrix.target }}
+      - name: Build static Linux fleet-agent
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: cargo build --release --target "${RUST_TARGET}" -p fleet-agent --bin fleet-agent
+      - name: Verify static linkage
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          BIN="target/${RUST_TARGET}/release/fleet-agent"
+          file "${BIN}"
+          file "${BIN}" | grep -Eq "statically linked|static-pie linked"
+      - name: Upload guest agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-agent-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/fleet-agent
+          if-no-files-found: error
+
+  libkrun-macos:
+    name: libkrun Build & Entitlement Sign (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-libkrun
+      - name: Install libkrun via Homebrew
+        run: brew install libkrun
+      - name: Clippy libkrun feature
+        run: cargo clippy -p fleet-vmm -p fleet-shim --all-targets --features libkrun -- -D warnings
+      - name: Build and codesign fleet-shim
+        run: ./scripts/build-libkrun-macos.sh release
