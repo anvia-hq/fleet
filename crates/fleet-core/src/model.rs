@@ -1,0 +1,183 @@
+use std::collections::BTreeMap;
+
+use fleet_proto::{OwnerId, SandboxId, SnapshotId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CoreError, EgressPolicy, ResourceLimits, SandboxState, SecretBinding, WorkspaceMountMode,
+    policy::{DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TTL_MS},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SandboxSource {
+    Image { reference: String },
+    Snapshot { snapshot_id: SnapshotId },
+}
+
+impl SandboxSource {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            Self::Image { reference } if reference.trim().is_empty() => Err(
+                CoreError::InvalidConfig("image reference must not be empty"),
+            ),
+            Self::Image { .. } | Self::Snapshot { .. } => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConfig {
+    pub id: SandboxId,
+    pub workspace_id: WorkspaceId,
+    pub owner_id: OwnerId,
+    pub source: SandboxSource,
+    pub workspace_mount: WorkspaceMountMode,
+    pub limits: ResourceLimits,
+    pub egress: EgressPolicy,
+    pub secrets: Vec<SecretBinding>,
+    pub env: BTreeMap<String, String>,
+    pub ttl_ms: u64,
+    pub idle_timeout_ms: u64,
+}
+
+impl SandboxConfig {
+    #[must_use]
+    pub fn new(
+        id: SandboxId,
+        workspace_id: WorkspaceId,
+        owner_id: OwnerId,
+        source: SandboxSource,
+    ) -> Self {
+        Self {
+            id,
+            workspace_id,
+            owner_id,
+            source,
+            workspace_mount: WorkspaceMountMode::default(),
+            limits: ResourceLimits::default(),
+            egress: EgressPolicy::default(),
+            secrets: Vec::new(),
+            env: BTreeMap::new(),
+            ttl_ms: DEFAULT_TTL_MS,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.source.validate()?;
+        self.limits.validate()?;
+        self.egress.validate()?;
+        for secret in &self.secrets {
+            secret.validate()?;
+            if self.env.contains_key(&secret.env_var) {
+                return Err(CoreError::InvalidConfig(
+                    "secret binding env_var must not collide with explicit sandbox env",
+                ));
+            }
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(CoreError::InvalidConfig(
+                    "sandbox env key must be non-empty and must not contain '=' or NUL",
+                ));
+            }
+            if value.contains('\0') {
+                return Err(CoreError::InvalidConfig(
+                    "sandbox env value must not contain NUL",
+                ));
+            }
+        }
+        if self.ttl_ms == 0 {
+            return Err(CoreError::InvalidConfig("ttl_ms must be greater than zero"));
+        }
+        if self.idle_timeout_ms == 0 {
+            return Err(CoreError::InvalidConfig(
+                "idle_timeout_ms must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmHandle {
+    pub sandbox_id: SandboxId,
+    pub driver: String,
+    pub pid: Option<u32>,
+    pub control_socket: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCapabilities {
+    pub disk_snapshot: bool,
+    pub live_memory_snapshot: bool,
+    pub warm_pool: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxRecord {
+    pub id: SandboxId,
+    pub workspace_id: WorkspaceId,
+    pub owner_id: OwnerId,
+    pub source: SandboxSource,
+    pub state: SandboxState,
+    pub driver: String,
+    pub shim_pid: Option<u32>,
+    pub control_socket: Option<String>,
+    pub created_at_ms: u64,
+    pub last_active_at_ms: u64,
+    pub ttl_ms: u64,
+    pub idle_timeout_ms: u64,
+}
+
+impl SandboxRecord {
+    #[must_use]
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        let ttl_deadline = self.created_at_ms.saturating_add(self.ttl_ms);
+        let idle_deadline = self.last_active_at_ms.saturating_add(self.idle_timeout_ms);
+        now_ms >= ttl_deadline || now_ms >= idle_deadline
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecOutcome {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub duration_ms: u64,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSnapshotRef {
+    pub digest: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySnapshotRef {
+    pub digest: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendAbiVersion {
+    pub driver: String,
+    pub abi: String,
+}
+
+/// Capability-aware snapshot model supporting Tier 1 (CoW disk) through
+/// Tier 3 (live memory + vCPU state) without breaking higher layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub workspace_id: WorkspaceId,
+    pub owner_id: OwnerId,
+    pub parent: Option<SnapshotId>,
+    pub disk: DiskSnapshotRef,
+    pub workspace_disk: Option<DiskSnapshotRef>,
+    pub memory: Option<MemorySnapshotRef>,
+    pub backend_abi: BackendAbiVersion,
+    pub created_at_ms: u64,
+}

@@ -1,0 +1,17 @@
+[package]
+name = "fleet-agent"
+description = "Lightweight guest PID 1 agent serving versioned fleet-proto RPC over vsock/unix streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+fleet-proto = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

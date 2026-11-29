@@ -1,0 +1,26 @@
+[package]
+name = "fleet-cli"
+description = "Thin CLI adapter over fleet-engine for human operators and coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fleet"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fleet-core.workspace = true
+fleet-engine.workspace = true
+fleet-proto.workspace = true
+fleet-vmm.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

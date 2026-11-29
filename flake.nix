@@ -1,5 +1,5 @@
 {
-  description = "fleet — basic Rust HTTP service";
+  description = "fleet — fast hardware-isolated microVM sandbox runtime";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -36,7 +36,7 @@
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           shellHook = ''
             echo "fleet dev shell — $(cargo --version)"
-            echo "run: cargo run   test: cargo test   check: cargo clippy --all-targets -- -D warnings"
+            echo "check: cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test"
           '';
         };
       });

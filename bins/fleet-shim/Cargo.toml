@@ -1,0 +1,26 @@
+[package]
+name = "fleet-shim"
+description = "Per-VM isolated supervisor process spawned by fleet-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+libkrun = ["fleet-vmm/libkrun"]
+
+[dependencies]
+clap.workspace = true
+fleet-core.workspace = true
+fleet-proto = { workspace = true, features = ["tokio"] }
+fleet-vmm.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+fleet-engine.workspace = true
+
+[lints]
+workspace = true

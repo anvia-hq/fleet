@@ -1,24 +1,42 @@
-[package]
-name = "fleet"
+[workspace]
+resolver = "3"
+members = [
+    "crates/fleet-proto",
+    "crates/fleet-core",
+    "crates/fleet-vmm",
+    "crates/fleet-agent",
+    "crates/fleet-engine",
+    "bins/fleet-shim",
+    "bins/fleet-cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Basic Rust HTTP service"
 license = "Apache-2.0"
 
-[dependencies]
-axum = "0.8"
+[workspace.dependencies]
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
-
-[dev-dependencies]
-http-body-util = "0.1"
 serde_json = "1"
-tower = { version = "0.5", features = ["util"] }
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
 
-[lints.rust]
+fleet-proto = { path = "crates/fleet-proto", default-features = false }
+fleet-core = { path = "crates/fleet-core" }
+fleet-vmm = { path = "crates/fleet-vmm" }
+fleet-agent = { path = "crates/fleet-agent" }
+fleet-engine = { path = "crates/fleet-engine" }
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
+expect_used = "warn"

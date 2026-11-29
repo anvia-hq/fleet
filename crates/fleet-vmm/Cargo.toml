@@ -1,0 +1,30 @@
+[package]
+name = "fleet-vmm"
+description = "Pluggable VmDriver implementations (mock, per-VM shim client, and optional libkrun FFI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+libkrun = []
+
+[dependencies]
+async-trait.workspace = true
+fleet-core.workspace = true
+fleet-proto = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+# Only the narrow `libkrun::ffi` adapter opts in via `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

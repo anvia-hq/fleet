@@ -1,53 +1,47 @@
 # fleet
 
-Basic Rust HTTP service, with a Nix flake for a reproducible dev shell and build.
+Fast, hardware-isolated microVM sandbox runtime built in Rust for local and cloud coding agents on macOS (Apple Silicon) and Linux.
 
-## Layout
+## Workspace Layout
 
+```text
+crates/
+├── fleet-proto/    # Versioned vsock/shim RPC protocol + validated IDs
+├── fleet-core/     # Pure domain models, lifecycle state machine, policies, driver traits (no I/O)
+├── fleet-vmm/      # Pluggable VmDriver impls (mock, shim client, optional `libkrun` FFI)
+├── fleet-agent/    # Guest PID 1 agent serving fleet-proto RPC
+└── fleet-engine/   # Orchestration engine, state store seam, and crash/TTL reconciler
+
+bins/
+├── fleet-shim/     # Per-VM isolated supervisor process
+└── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json` ready)
 ```
-src/lib.rs        router + handlers (testable, no I/O)
-src/main.rs       binary: binds a port, serves the router
-tests/api.rs      integration tests over the router
-flake.nix         devShell (rustc, cargo, clippy, rustfmt, rust-analyzer) + package
-```
 
-## Endpoints
+See [AGENTS.md](./AGENTS.md), [docs/products/](./docs/products/README.md), [docs/decision/](./docs/decision/README.md), and [docs/rules/](./docs/rules/README.md) for the full architecture and phased roadmap.
 
-| Path      | Response                            |
-| --------- | ----------------------------------- |
-| `GET /`   | `{"name":"fleet","version":"0.1.0"}` |
-| `GET /health` | `{"status":"ok"}`               |
-
-## Run
-
-With Nix (recommended, no toolchain setup):
+## Quick Start
 
 ```sh
-nix develop                 # or: direnv allow, then cd in
-cargo run                   # http://0.0.0.0:8080
-PORT=9000 cargo run          # override the port
+# Enter reproducible dev shell (optional)
+nix develop
+
+# Build workspace binaries (fleet, fleet-shim, fleet-agent)
+cargo build --workspace
+
+# Inspect active driver capabilities
+cargo run -p fleet-cli -- info --json
+
+# Run an ephemeral sandbox via the in-memory mock driver
+cargo run -p fleet-cli -- run --json -- echo hello fleet
+
+# Run an ephemeral sandbox via the isolated per-VM fleet-shim process
+cargo run -p fleet-cli -- --driver shim run --json -- echo hello from shim
 ```
 
-With an existing Rust toolchain:
-
-```sh
-cargo run
-```
-
-## Check
+## Verification
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --workspace
 ```
-
-## Build
-
-```sh
-nix build          # ./result/bin/fleet
-nix run            # build + run
-```
-
-The dev shell pins rust from `nixos-unstable`; the flake's `packages.default` builds the
-same sources with `buildRustPackage` against the committed `Cargo.lock`.
