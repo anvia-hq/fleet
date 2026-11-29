@@ -4,19 +4,20 @@ Examples use CLI syntax. The same steps map one-to-one onto MCP tools and HTTP r
 
 ## Run tests for an untrusted change
 
+One-shot, with only the hosts the install needs:
+
 ```sh
-fleet create --id try1 --workspace-dir . --allow-host registry.npmjs.org --json
-fleet exec try1 --ndjson -- /bin/sh -c 'cd /workspace && npm ci && npm test'
-fleet rm try1
+fleet run --workspace-dir . --allow-host registry.npmjs.org \
+  -- /bin/sh -c 'cd /workspace && npm ci && npm test'
 ```
 
-Allow only the registry hosts the install needs. If it fails on a blocked host, add that specific host rather than opening everything.
+If it fails on a blocked host, add that specific host rather than opening everything. `fleet run` destroys the sandbox afterwards, so nothing persists. To keep a networked sandbox for several commands, create it through MCP (`sandbox_create` with `egress_hosts`) or the HTTP API, since `fleet create` does not accept egress flags.
 
 ## Make changes, review, then land them
 
 ```sh
 fleet create --id work --workspace-dir . --json
-fleet exec work -- /bin/sh -c 'cd /workspace && ./scripts/refactor.sh'
+fleet exec work -- /bin/sh -c 'cd /workspace && ./scripts/refactor.sh'   # offline: no network
 fleet diff work --json              # inspect every changed path first
 fleet export work --out ./agent-result --json
 fleet stop work && fleet rm work

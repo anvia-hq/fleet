@@ -24,21 +24,37 @@ Add `--json` to any command for a structured result. Use `--ndjson` on `exec` fo
 | `fleet stop <id>` / `fleet rm <id>` | Stop; destroy. |
 | `fleet reap` | Reconcile dead VMs and expire TTL/idle sandboxes. |
 
-## Common options
+## Options
 
-`create` and `run` share these:
+Shared by `create` and `run`:
 
 | Option | Meaning |
 | --- | --- |
 | `--image <ref>` | OCI image. |
 | `--id <id>` | Sandbox ID (generated if omitted). |
 | `--workspace-dir <dir>` | Host directory to fork copy-on-write into `/workspace`. |
+| `--cpu <n>` / `--mem <mib>` | Resources (defaults 2 vCPU, 512 MiB). |
+| `--owner <id>` | Owner identity (defaults to `$USER`). |
+
+`create` only:
+
+| Option | Meaning |
+| --- | --- |
+| `--mount-mode cow\|ro\|rw` | Workspace mount mode (default `cow`). |
+| `--ttl-ms <n>` / `--idle-timeout-ms <n>` | Expiry controls. |
+
+`run` only (one-shot sandboxes):
+
+| Option | Meaning |
+| --- | --- |
 | `--allow-host <pattern>` | Allow egress to a host or `*.domain` (repeatable). Omit for no network. |
 | `--secret ENV=host1,host2` | Bind a host env var as a placeholder, valid only for those hosts (repeatable). |
 | `--env KEY=VALUE` | Guest env var (repeatable). |
-| `--cpu <n>` / `--mem <mib>` | Resources (defaults 2 vCPU, 512 MiB). |
 | `--cwd <dir>` / `--timeout-ms <n>` | Working directory and command timeout. |
-| `--owner <id>` | Owner identity (defaults to `$USER`). |
+
+`exec` accepts `--cwd`, `--env`, `--timeout-ms`, and `--ndjson`.
+
+**Networking limits of the CLI:** a persistent sandbox made with `fleet create` has no network, and `exec` cannot add any. For a sandbox that needs egress or secrets, use `fleet run` for one-shot work, or create the sandbox through the MCP server or HTTP API, which accept `egress_hosts` / `egress` and `secrets` on creation.
 
 ## Reading results
 
@@ -47,8 +63,8 @@ Add `--json` to any command for a structured result. Use `--ndjson` on `exec` fo
 ## Example
 
 ```sh
-fleet create --id work --workspace-dir . --allow-host registry.npmjs.org --json
-fleet exec work --ndjson -- /bin/sh -c 'cd /workspace && npm ci && npm test'
+fleet create --id work --workspace-dir . --json
+fleet exec work --ndjson -- /bin/sh -c 'cd /workspace && ./scripts/build.sh'
 fleet diff work --json
 fleet export work --out ./result --json
 fleet stop work && fleet rm work

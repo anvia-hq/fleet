@@ -22,7 +22,7 @@ The roadmap lists an optional MCP server so coding agents can drive sandboxes th
    - IDs are validated with `fleet-proto` types before being placed into a URL path.
    - Listing is always owner-scoped (`all` is never exposed).
    - Secrets are referenced by env var name only and must be operator-allowlisted with `--allow-secret-env` (default none).
-5. Implement the small JSON-RPC subset directly (`initialize`, `ping`, `tools/list`, `tools/call`; notifications ignored; batches rejected) rather than adding an MCP SDK dependency. Negotiate protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05`. Requests are handled concurrently with a single serialized writer.
+5. Implement the small JSON-RPC subset directly (`initialize`, `ping`, `tools/list`, `tools/call`; notifications ignored; batches rejected) rather than adding an MCP SDK dependency. Negotiate protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05`. Requests are handled concurrently (capped at 32 in flight, reading pauses when saturated) with a single serialized writer and bounded reply buffer; lines over 2 MiB or not valid UTF-8 get a JSON-RPC error without ending the session.
 6. Expose one tool per lifecycle operation: `image_pull`, `sandbox_create`, `sandbox_list`, `sandbox_exec`, `fs_read`, `fs_write`, `fs_list`, `sandbox_diff`, `sandbox_export`, `sandbox_stop`, `sandbox_destroy`, `snapshot_create`, `snapshot_list`, `snapshot_fork`, `snapshot_delete`. Tool failures are returned as results with `isError: true`; only protocol problems use JSON-RPC errors.
 
 ## Alternatives Considered

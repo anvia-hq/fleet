@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 
@@ -23,6 +23,11 @@ const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_TOOL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const OWNER_HEADER: &str = "x-fleet-owner";
+/// Maximum accepted size of one JSON-RPC line (matches the router's request body ceiling).
+const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum concurrently executing requests per session; reading pauses when saturated.
+const MAX_IN_FLIGHT_REQUESTS: usize = 32;
+const REPLY_BUFFER: usize = 256;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -203,7 +208,7 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(REPLY_BUFFER);
     let writer_task = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if writer.write_all(line.as_bytes()).await.is_err()
@@ -215,29 +220,58 @@ where
         }
     });
 
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
     let mut in_flight = JoinSet::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
+    let mut buf: Vec<u8> = Vec::new();
+    let result = loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(err) => break Err(err),
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+        let rejection = if buf.len() > MAX_LINE_BYTES {
+            Some(error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                "message too large",
+            ))
+        } else if std::str::from_utf8(&buf).is_err() {
+            Some(error_response(
+                Value::Null,
+                PARSE_ERROR,
+                "message is not valid UTF-8",
+            ))
+        } else {
+            None
+        };
+        if let Some(reply) = rejection {
+            if tx.send(reply.to_string()).await.is_err() {
+                break Ok(());
+            }
             continue;
         }
-        let owned = trimmed.to_string();
+        let owned = String::from_utf8_lossy(&buf).trim().to_string();
+        if owned.is_empty() {
+            continue;
+        }
+
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            break Ok(());
+        };
         let server = Arc::clone(&server);
         let tx = tx.clone();
         in_flight.spawn(async move {
             if let Some(reply) = server.handle_line(&owned).await {
-                let _ = tx.send(reply);
+                let _ = tx.send(reply).await;
             }
+            drop(permit);
         });
-    }
+    };
 
     while in_flight.join_next().await.is_some() {}
     drop(tx);
     let _ = writer_task.await;
-    Ok(())
+    result
 }

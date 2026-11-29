@@ -15,7 +15,7 @@ description: Run untrusted or experimental code in hardware-isolated microVM san
 | You have a shell and the `fleet` binary | **CLI with `--json`** | [references/cli.md](references/cli.md) |
 | You are a remote service or need streaming/PTY over the network | **HTTP API** | [references/http-api.md](references/http-api.md) |
 
-All three behave the same: same lifecycle, same limits, same security rules.
+All three share the same lifecycle, limits, and security rules. Capabilities differ slightly: persistent sandboxes with network egress or secrets can be created through MCP or HTTP, while the CLI offers egress and secrets only on one-shot `fleet run`.
 
 ## Core workflow
 
@@ -32,7 +32,7 @@ For one-shot commands where you do not need state afterwards, use the CLI `fleet
 - **Keep the sandbox, not the host, as the place for side effects.** Install, build, and test inside; export only what you reviewed.
 - **Reuse a sandbox across commands.** Booting is fast, but installed packages and build caches live in the sandbox, so create once and `exec` many times.
 - **Snapshot before risky steps.** `snapshot create` is instant and copy-on-write; `fork` a snapshot to retry from a known-good state or to try two approaches in parallel.
-- **Allow network access narrowly.** Pass only the hosts you need (`egress_hosts` / `--allow-host`), for example the package registry and git host. Everything else, including loopback, private ranges, and cloud metadata addresses, is blocked.
+- **Allow network access narrowly.** Pass only the hosts you need (`egress_hosts` in MCP/HTTP, `--allow-host` on `fleet run`), for example the package registry and git host. Everything else, including loopback, private ranges, and cloud metadata addresses, is blocked.
 - **Never put credentials in commands, files, or env values.** Bind a host secret by environment variable name; the sandbox sees an opaque placeholder and the host substitutes the real value only for the listed hosts. See [references/security-and-limits.md](references/security-and-limits.md).
 - **Do not try to bypass the boundaries.** Path-escape, owner, secret, and mount refusals are intentional. Change your approach instead of retrying the same call.
 - **Always destroy sandboxes you created** when the task ends, including on failure.

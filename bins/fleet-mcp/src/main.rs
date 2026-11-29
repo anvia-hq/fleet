@@ -132,14 +132,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let server = Arc::new(McpServer::new(build_router(state), owner.as_str()));
     let stdin = BufReader::new(tokio::io::stdin());
-    tokio::select! {
-        result = serve(server, stdin, tokio::io::stdout()) => result?,
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    let outcome = tokio::select! {
+        result = serve(server, stdin, tokio::io::stdout()) => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
 
+    // Always stop the reaper cleanly, even when stdio failed.
     let _ = shutdown_tx.send(true);
     if let Some(handle) = reaper {
         let _ = handle.await;
     }
+    outcome?;
     Ok(())
 }

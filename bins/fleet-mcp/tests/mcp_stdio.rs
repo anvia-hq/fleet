@@ -95,6 +95,13 @@ impl Client {
         Ok(())
     }
 
+    async fn send_bytes(&mut self, bytes: &[u8]) -> TestResult {
+        self.writer.write_all(bytes).await?;
+        self.writer.write_all(b"\n").await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
     async fn read_reply(&mut self) -> Result<Value, Box<dyn std::error::Error>> {
         let mut line = String::new();
         self.reader.read_line(&mut line).await?;
@@ -395,5 +402,22 @@ async fn allowlisted_secret_binds_and_raw_value_never_appears_in_replies() -> Te
         .await?;
     assert!(!err);
     assert!(!exec.to_string().contains("sk-mcp-live-secret-do-not-leak"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_input_is_rejected_without_ending_the_session() -> TestResult {
+    let h = build_harness(false)?;
+    let mut c = Client::connect(h.router, "alice");
+
+    c.send_bytes(&[0xff, 0xfe, 0xfd]).await?;
+    assert_eq!(c.read_reply().await?["error"]["code"], -32700);
+
+    let oversized = vec![b'a'; 2 * 1024 * 1024 + 16];
+    c.send_bytes(&oversized).await?;
+    assert_eq!(c.read_reply().await?["error"]["code"], -32600);
+
+    let ping = c.rpc("ping", json!({})).await?;
+    assert_eq!(ping["result"], json!({}), "session must survive bad input");
     Ok(())
 }

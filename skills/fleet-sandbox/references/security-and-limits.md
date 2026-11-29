@@ -25,7 +25,7 @@
 | Sandbox TTL | 30 min; idle timeout also applies |
 | File write size | 512 KiB per `fs_write` |
 | HTTP request body | 2 MiB |
-| Reserved env names | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CARGO_HTTP_CAINFO`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` (managed by the host proxy; cannot be overridden) |
+| Reserved env names | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CARGO_HTTP_CAINFO`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` (managed by the host proxy; rejected in `exec` always, and in `create` whenever egress or secrets are enabled) |
 
 For files larger than 512 KiB, have a command inside the sandbox produce them (download an allowed URL, generate, or copy within `/workspace`).
 
@@ -38,9 +38,10 @@ For files larger than 512 KiB, have a command inside the sandbox produce them (d
 | `bad_request`: secret bindings require allowlist | Add `egress_hosts` / `--allow-host` for the secret's hosts. |
 | `bad_request`: env must not override proxy/CA variables | Remove the reserved variable from `env`. |
 | `forbidden`: explicit_read_write disabled | Use the default `cow_fork` mount and `export` the results. |
-| `bad_request`: unknown argument | The MCP tool does not accept that field (for example `owner_id`). Remove it. |
+| MCP result text `unknown argument '...'` (or `'x' is required`, invalid ID) | The tool rejected the arguments before dispatch; these arrive as plain text with `isError: true`, not as a JSON error body. Remove or fix the argument (for example `owner_id` is never accepted). |
 | Command cannot reach a host | Not in the allowlist, or it resolves to a blocked private address. Add the exact host if it is legitimate. |
 | TLS error from a tool inside the sandbox | The tool pins certificates or ignores the CA environment variables the proxy sets. Point it at the system CA bundle or use a different client. |
-| Sandbox not found or not running | It expired (TTL/idle) or belongs to a different owner. Run `fleet ls` / `sandbox_list`, then recreate or fork from a snapshot. |
+| Sandbox not found or not running | It expired (TTL/idle). Run `fleet ls` / `sandbox_list`, then recreate or fork from a snapshot. |
+| `owner_mismatch` | The sandbox or snapshot belongs to a different owner. Use the owner identity that created it. |
 | `payload_too_large` | The write exceeds 512 KiB; generate the file inside the sandbox instead. |
 | Memory snapshot or fork refused | The backend lacks live memory snapshots. Use Firecracker on Linux, or drop `include_memory` / `require_memory`. |
