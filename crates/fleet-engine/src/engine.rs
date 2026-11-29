@@ -441,13 +441,18 @@ impl FleetEngine {
         entry.record.control_socket = None;
         entry.handle = None;
         let _ = self.store.update(entry.clone()).await;
-        self.emit(
-            &entry.record.owner_id,
-            EventKind::SandboxFailed,
-            entry.record.id.as_str(),
-            format!("create failed: {cause}"),
-        )
-        .await;
+        warn!(sandbox_id = %entry.record.id, error = %cause, "sandbox create failed");
+        // A missing image is a caller error fixed by pulling, and its record is removed right
+        // after this call, so it is not an alert-worthy event about a sandbox that will not exist.
+        if !matches!(cause, CoreError::ImageNotFound(_)) {
+            self.emit(
+                &entry.record.owner_id,
+                EventKind::SandboxFailed,
+                entry.record.id.as_str(),
+                format!("create failed: {}", failure_class(cause)),
+            )
+            .await;
+        }
     }
 
     /// Lightweight checkout probe used by `WarmPool`: verifies the sandbox is `Running`,
@@ -1057,11 +1062,12 @@ impl FleetEngine {
                         true,
                     )
                     .await;
+                warn!(sandbox_id = %id, error = %err, "sandbox stop failed");
                 self.emit(
                     &entry.record.owner_id,
                     EventKind::SandboxFailed,
                     id.as_str(),
-                    format!("stop failed: {err}"),
+                    format!("stop failed: {}", failure_class(&err)),
                 )
                 .await;
                 return Err(err);
@@ -1169,25 +1175,15 @@ impl FleetEngine {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.fail_start(
-                        id,
-                        &record.owner_id,
-                        format!("network attach failed: {err}"),
-                    )
-                    .await;
+                    self.fail_start(id, &record.owner_id, &err).await;
                     return Err(err);
                 }
             }
         } else if !matches!(stored.egress, EgressPolicy::Disabled) {
-            self.fail_start(
-                id,
-                &record.owner_id,
-                "egress policy requires a configured NetworkDriver".to_string(),
-            )
-            .await;
-            return Err(CoreError::Network(
-                "egress policy requires a configured NetworkDriver".into(),
-            ));
+            let err =
+                CoreError::Network("egress policy requires a configured NetworkDriver".into());
+            self.fail_start(id, &record.owner_id, &err).await;
+            return Err(err);
         }
 
         let (ws_path, ws_ro) = match record.workspace_mount {
@@ -1254,8 +1250,7 @@ impl FleetEngine {
                     }
                     Err(err) => {
                         let _ = self.driver.stop(&handle).await;
-                        self.fail_start(id, &record.owner_id, format!("state write failed: {err}"))
-                            .await;
+                        self.fail_start(id, &record.owner_id, &err).await;
                         return Err(err);
                     }
                 }
@@ -1270,8 +1265,7 @@ impl FleetEngine {
                 Ok(starting.record)
             }
             Err(err) => {
-                self.fail_start(id, &record.owner_id, format!("boot failed: {err}"))
-                    .await;
+                self.fail_start(id, &record.owner_id, &err).await;
                 Err(err)
             }
         }
@@ -1279,7 +1273,8 @@ impl FleetEngine {
 
     /// Marks a failed `start` as `Failed` and detaches networking. Unlike `mark_create_failed` it
     /// keeps the sandbox's disk and workspace so nothing the user built is lost before `destroy`.
-    async fn fail_start(&self, id: &SandboxId, owner: &OwnerId, reason: String) {
+    async fn fail_start(&self, id: &SandboxId, owner: &OwnerId, cause: &CoreError) {
+        warn!(sandbox_id = %id, error = %cause, "sandbox start failed");
         if let Some(network) = &self.network {
             let _ = network.detach(id).await;
         }
@@ -1297,7 +1292,7 @@ impl FleetEngine {
             owner,
             EventKind::SandboxFailed,
             id.as_str(),
-            format!("start failed: {reason}"),
+            format!("start failed: {}", failure_class(cause)),
         )
         .await;
     }
@@ -1503,14 +1498,18 @@ impl FleetEngine {
                                 now.saturating_sub(entry.record.last_active_at_ms) / 1000
                             )
                         };
-                        if self.stop_inner(&id, owner).await.is_ok() {
-                            self.emit(
-                                &entry.record.owner_id,
-                                EventKind::SandboxReaped,
-                                id.as_str(),
-                                reason,
-                            )
-                            .await;
+                        if let Ok((_, changed)) = self.stop_inner(&id, owner).await {
+                            // When a user's stop won the race it already logged `sandbox_stopped`;
+                            // logging a reap too would describe one stop twice.
+                            if changed {
+                                self.emit(
+                                    &entry.record.owner_id,
+                                    EventKind::SandboxReaped,
+                                    id.as_str(),
+                                    reason,
+                                )
+                                .await;
+                            }
                             report.reaped_expired.push(id);
                         }
                     }
@@ -1600,6 +1599,21 @@ impl FleetEngine {
             }
         }
         Ok(entry)
+    }
+}
+
+/// Coarse, path-free failure label for activity events. The full error (which can embed host
+/// paths or text supplied by the shim) goes to `tracing` only, because events are stored durably
+/// and shown to other owners (ADR 0012).
+fn failure_class(err: &CoreError) -> &'static str {
+    match err {
+        CoreError::ImageNotFound(_) => "image not found",
+        CoreError::Network(_) => "network setup failed",
+        CoreError::Storage(_) => "storage error",
+        CoreError::Driver(_) => "VM driver error",
+        CoreError::UnsupportedCapability(_) => "unsupported capability",
+        CoreError::InvalidConfig(_) => "invalid configuration",
+        _ => "internal error",
     }
 }
 
@@ -2358,7 +2372,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::SandboxFailed);
         assert!(events[0].kind.is_alert());
-        assert!(events[0].message.starts_with("create failed"));
+        assert_eq!(events[0].message, "create failed: network setup failed");
+        assert!(!events[0].message.contains("NetworkDriver"));
         let bob = OwnerId::new("bob")?;
         assert!(engine.list_events(Some(&bob), None, 10).await?.is_empty());
         Ok(())
@@ -2640,6 +2655,8 @@ mod tests {
         // No Failed record and no empty rootfs directory are left behind.
         assert!(engine.list(None).await?.is_empty());
         assert!(!tmp.0.join("store/sandboxes/sbx_no_image/rootfs").exists());
+        // A fixable caller error is not logged as an alert about a sandbox that does not exist.
+        assert!(engine.list_events(None, None, 10).await?.is_empty());
 
         // Once the image exists, the same sandbox ID can be created.
         storage.install_empty_image("ghcr.io/fleet/dev:latest")?;

@@ -232,7 +232,9 @@ pub trait EventLog: Send + Sync {
     async fn record_event(&self, event: NewEvent) -> Result<(), CoreError>;
 
     /// Returns up to `limit` most recent events (oldest first), optionally only those with an id
-    /// greater than `after_id` and only for `owner` when given.
+    /// greater than `after_id` and only for `owner` when given. If more than `limit` events are
+    /// newer than `after_id`, the oldest of them are skipped: this is a recent-activity view, not
+    /// a lossless cursor.
     async fn list_events(
         &self,
         owner: Option<&OwnerId>,
