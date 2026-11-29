@@ -98,6 +98,11 @@ struct Args {
     #[command(flatten)]
     network: fleet_server::bootstrap::NetworkArgs,
 
+    /// Owner assumed for authenticated requests that omit `X-Fleet-Owner`, so single-owner API
+    /// clients need no header. Requires `--api-token`; an explicit header always wins.
+    #[arg(long, env = "FLEET_DEFAULT_OWNER")]
+    default_owner: Option<String>,
+
     /// Interval in seconds for background TTL/idle reaping and crash reconciliation (0 disables).
     #[arg(long, default_value_t = 30)]
     reap_interval_secs: u64,
@@ -121,6 +126,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "refusing to bind non-loopback address without --api-token / FLEET_API_TOKEN".into(),
         );
     }
+
+    let default_owner = match args.default_owner.filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => {
+            if api_token.is_none() {
+                return Err("--default-owner requires --api-token / FLEET_API_TOKEN".into());
+            }
+            Some(fleet_proto::OwnerId::new(raw)?)
+        }
+        None => None,
+    };
 
     let workspace_root = match args.workspace_root {
         Some(dir) => dir,
@@ -157,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_explicit_rw_mounts: args.allow_explicit_rw_mounts,
             allow_unrestricted_egress: args.network.allow_unrestricted_egress,
             default_image: args.default_image,
-            default_owner: None,
+            default_owner,
             enable_docs,
         })?
         .with_shutdown(shutdown_rx.clone()),

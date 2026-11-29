@@ -17,6 +17,7 @@ Before making an architectural, storage, protocol, security, or tooling change, 
 | [0007](./0007-firecracker-vmm-and-live-memory-snapshots.md) | Firecracker VMM backend (Apache-2.0) and Tier 3 live memory-state snapshots | Accepted | 2026-11-29 |
 | [0008](./0008-mcp-stdio-server-over-in-process-router.md) | MCP stdio server as a thin adapter over the in-process `fleet-server` router | Accepted | 2026-11-29 |
 | [0009](./0009-opt-in-egress-modes-and-operator-internal-allowlist.md) | Opt-in unrestricted egress, long-lived tunnels, and an operator internal-host allowlist | Accepted | 2026-11-29 |
+| [0010](./0010-sandbox-provider-lifecycle-primitives.md) | Restartable sandboxes, lease updates, independent snapshots, and fail-closed images | Accepted | 2026-11-29 |
 
 ## Lifecycle Rules
 

@@ -89,6 +89,17 @@ FLEET_API_TOKEN="dev-token" cargo run -p fleet-server -- \
   --allow-secret-env OPENAI_API_KEY
 ```
 
+Operator flags that widen what API clients can ask for are all off by default (ADR 0009, ADR 0010):
+
+| Flag | Env | Effect |
+| --- | --- | --- |
+| `--allow-unrestricted-egress` | `FLEET_ALLOW_UNRESTRICTED_EGRESS` | Clients may create sandboxes with `egress.mode = "unrestricted"`. |
+| `--allow-egress-cidr <cidr>` | `FLEET_ALLOW_EGRESS_CIDRS` | Sandboxes may reach this otherwise blocked range (LAN, mesh, loopback). |
+| `--allow-connect-port <port>` | `FLEET_ALLOW_CONNECT_PORTS` | Extra `CONNECT` port besides 443. |
+| `--default-image <ref>` | `FLEET_DEFAULT_IMAGE` | Image when a create request omits `image` (`alpine:3.20`). |
+| `--auto-pull-images` | `FLEET_AUTO_PULL_IMAGES` | Pull missing images on create instead of returning `image_not_found`. |
+| `--default-owner <id>` | `FLEET_DEFAULT_OWNER` | Owner for authenticated requests without `X-Fleet-Owner` (needs `--api-token`). |
+
 ## MCP Server
 
 `fleet-mcp` speaks MCP over stdio (see [ADR 0008](./docs/decision/0008-mcp-stdio-server-over-in-process-router.md)). It reuses the `fleet-server` router in-process, so path, secret, and owner policy live in one place.

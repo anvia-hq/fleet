@@ -21,7 +21,8 @@ Add `--json` to any command for a structured result. Use `--ndjson` on `exec` fo
 | `fleet snapshot ls` / `snapshot rm <snap>` | List and remove snapshots. |
 | `fleet fork <snap> --id <new>` | New sandbox from a snapshot (`--require-memory` to fail closed). |
 | `fleet ls [--all]` | List sandboxes. |
-| `fleet stop <id>` / `fleet rm <id>` | Stop; destroy. |
+| `fleet stop <id>` / `fleet start <id>` / `fleet rm <id>` | Stop; start a stopped sandbox again (not for sandboxes created with secrets); destroy. |
+| `fleet extend <id> [--ttl-ms N] [--idle-timeout-ms N \| --no-idle-timeout] [--touch]` | Extend the lease: TTL measured from now, idle timeout, or heartbeat. |
 | `fleet reap` | Reconcile dead VMs and expire TTL/idle sandboxes. |
 
 ## Options
@@ -48,11 +49,16 @@ Shared by `create` and `run`:
 | Option | Meaning |
 | --- | --- |
 | `--allow-host <pattern>` | Allow egress to a host or `*.domain` (repeatable). Omit for no network. |
+| `--allow-all-egress` | Any public host and port through the host proxy (SSRF blocking stays on). Cannot be combined with `--allow-host` or `--secret`. |
 | `--secret ENV=host1,host2` | Bind a host env var as a placeholder, valid only for those hosts (repeatable). |
 | `--env KEY=VALUE` | Guest env var (repeatable). |
 | `--cwd <dir>` / `--timeout-ms <n>` | Working directory and command timeout. |
 
+`fork` also accepts `--env`, `--allow-host`, `--allow-all-egress`, and `--secret`, with the same rules as `run`.
+
 `exec` accepts `--cwd`, `--env`, `--timeout-ms`, and `--ndjson`.
+
+Global options: `--auto-pull` (pull a missing image on create instead of failing), `--allow-egress-cidr <cidr>` (let sandboxes reach an otherwise blocked internal range such as a LAN control plane), and `--allow-connect-port <port>`. Without `--auto-pull`, an unpulled image fails with an `image_not_found` error; run `fleet image pull <ref>` first.
 
 **Networking limits of the CLI:** a persistent sandbox made with `fleet create` has no network, and `exec` cannot add any. For a sandbox that needs egress or secrets, use `fleet run` for one-shot work, or create the sandbox through the MCP server or HTTP API, which accept `egress_hosts` / `egress` and `secrets` on creation.
 

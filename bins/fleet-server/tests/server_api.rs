@@ -1437,3 +1437,74 @@ async fn unpulled_images_fail_closed_with_404_and_the_default_image_is_configura
     assert_eq!(status, StatusCode::CREATED, "{body}");
     Ok(())
 }
+
+#[tokio::test]
+async fn default_owner_fills_a_missing_header_but_never_overrides_an_explicit_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness_with(true, |cfg| {
+        cfg.default_owner = fleet_proto::OwnerId::new("solo").ok();
+    })?;
+
+    // No header: the authenticated request becomes the default owner for create, get, and list.
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        None,
+        Some(json!({ "id": "solo-1" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body)?["owner_id"], "solo");
+    let (status, _, _) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes/solo-1",
+        Some(TEST_TOKEN),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // An explicit header still wins, so other owners stay isolated from the default owner.
+    let (status, _, _) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes/solo-1",
+        Some(TEST_TOKEN),
+        Some("mallory"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("mallory"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body)?, json!([]));
+
+    // Without the Bearer token there is no fallback at all (the request is unauthorized), and a
+    // server without a default owner still demands the header.
+    let (status, _, _) = send(&h.app, Method::GET, "/v1/sandboxes", None, None, None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let strict = build_harness()?;
+    let (status, _, _) = send(
+        &strict.app,
+        Method::GET,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}

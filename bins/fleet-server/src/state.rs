@@ -106,6 +106,17 @@ impl ServerState {
         self.shutdown_rx.clone()
     }
 
+    /// The operator's fallback owner, honored only when the server enforces Bearer auth so an
+    /// unauthenticated loopback server never invents identities.
+    #[must_use]
+    pub fn default_owner_for_authenticated(&self) -> Option<OwnerId> {
+        if self.requires_auth() {
+            self.default_owner.clone()
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub const fn requires_auth(&self) -> bool {
         self.api_token_sha256.is_some()

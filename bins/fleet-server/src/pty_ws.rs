@@ -48,7 +48,7 @@ pub(crate) async fn pty_websocket(
     Query(query): Query<PtyQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let pty_req = build_pty_request(query)?;
 
     // Validate ownership, running state, and open the PTY BEFORE upgrading to WebSocket

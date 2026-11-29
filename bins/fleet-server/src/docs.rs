@@ -130,7 +130,7 @@ fn openapi_parameters() -> Value {
             "name": "X-Fleet-Owner",
             "in": "header",
             "required": true,
-            "description": "Caller owner identifier enforcing multi-user sandbox and snapshot isolation (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).",
+            "description": "Caller owner identifier enforcing multi-user sandbox and snapshot isolation (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). Optional when the server runs with --default-owner and an API token: authenticated requests without the header act as that owner. An explicit header always wins.",
             "schema": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": ID_PATTERN, "examples": ["alice"] }
         },
         "XFleetOwnerOptional": {

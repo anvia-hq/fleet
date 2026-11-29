@@ -196,7 +196,7 @@ async fn create_sandbox(
     headers: HeaderMap,
     Json(body): Json<CreateSandboxBody>,
 ) -> Result<(StatusCode, Json<SandboxRecord>), ApiError> {
-    let owner = resolve_owner_for_create(&headers, body.owner_id)?;
+    let owner = resolve_owner_for_create(&state, &headers, body.owner_id)?;
     let sandbox_id = match body.id {
         Some(id) => id,
         None => generate_sandbox_id()?,
@@ -356,7 +356,7 @@ async fn list_sandboxes(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Vec<SandboxRecord>>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let records = state.engine.list(owner.as_ref()).await?;
     Ok(Json(records))
 }
@@ -366,7 +366,7 @@ async fn get_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state.engine.get(&id, Some(&owner)).await?;
     Ok(Json(record))
 }
@@ -386,7 +386,7 @@ async fn exec_sandbox(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExecBody>,
 ) -> Result<Json<ExecOutcome>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let req = build_exec_request(body)?;
     let outcome = state.engine.exec(&id, Some(&owner), req).await?;
     Ok(Json(outcome))
@@ -398,7 +398,7 @@ async fn exec_sandbox_stream(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExecBody>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let req = build_exec_request(body)?;
 
     // Verify sandbox ownership, existence, and `Running` state BEFORE returning 200 SSE.
@@ -533,7 +533,7 @@ async fn fs_read(
     Path(id): Path<SandboxId>,
     Json(body): Json<FsReadBody>,
 ) -> Result<Json<FsReadResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let data = state.engine.fs_read(&id, Some(&owner), &body.path).await?;
     Ok(Json(FsReadResponse {
         sandbox_id: id,
@@ -562,7 +562,7 @@ async fn fs_write(
     Path(id): Path<SandboxId>,
     Json(body): Json<FsWriteBody>,
 ) -> Result<Json<FsWriteResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     if body.content.len() > MAX_FS_PAYLOAD_BYTES {
         return Err(ApiError::payload_too_large(format!(
             "fs write exceeds maximum size ({MAX_FS_PAYLOAD_BYTES} bytes)"
@@ -595,7 +595,7 @@ async fn fs_list(
     Path(id): Path<SandboxId>,
     Query(query): Query<FsListQuery>,
 ) -> Result<Json<Vec<FsEntry>>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let entries = state.engine.fs_list(&id, Some(&owner), &query.path).await?;
     Ok(Json(entries))
 }
@@ -605,7 +605,7 @@ async fn diff_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<WorkspaceDiff>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let diff = state.engine.diff(&id, Some(&owner)).await?;
     Ok(Json(diff))
 }
@@ -621,7 +621,7 @@ async fn export_sandbox(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExportBody>,
 ) -> Result<Json<WorkspaceDiff>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let dest = state.resolve_contained_path(&body.out_dir, false).await?;
     let dest_str = dest.to_string_lossy();
     let diff = state.engine.export(&id, Some(&owner), &dest_str).await?;
@@ -633,7 +633,7 @@ async fn stop_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state.engine.stop(&id, Some(&owner)).await?;
     Ok(Json(record))
 }
@@ -643,7 +643,7 @@ async fn start_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state.engine.start(&id, Some(&owner)).await?;
     Ok(Json(record))
 }
@@ -673,7 +673,7 @@ async fn update_sandbox_lease(
     Path(id): Path<SandboxId>,
     Json(body): Json<UpdateLeaseBody>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state
         .engine
         .update_lease(
@@ -707,7 +707,7 @@ async fn destroy_sandbox(
     Path(id): Path<SandboxId>,
     Query(query): Query<DestroyQuery>,
 ) -> Result<Json<DestroyResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     state.engine.destroy(&id, Some(&owner), query.force).await?;
     Ok(Json(DestroyResponse {
         sandbox_id: id,
@@ -728,7 +728,7 @@ async fn create_snapshot(
     Path(id): Path<SandboxId>,
     Json(body): Json<CreateSnapshotBody>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let snapshot_id = match body.id {
         Some(snap_id) => snap_id,
         None => generate_snapshot_id()?,
@@ -752,7 +752,7 @@ async fn list_snapshots(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Vec<Snapshot>>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let snaps = state.engine.list_snapshots(owner.as_ref()).await?;
     Ok(Json(snaps))
 }
@@ -762,7 +762,7 @@ async fn get_snapshot(
     headers: HeaderMap,
     Path(id): Path<SnapshotId>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let snap = state.engine.get_snapshot(&id, Some(&owner)).await?;
     Ok(Json(snap))
 }
@@ -790,7 +790,7 @@ async fn fork_snapshot(
     Path(snapshot_id): Path<SnapshotId>,
     Json(body): Json<ForkSnapshotBody>,
 ) -> Result<(StatusCode, Json<SandboxRecord>), ApiError> {
-    let owner = resolve_owner_for_create(&headers, body.owner_id)?;
+    let owner = resolve_owner_for_create(&state, &headers, body.owner_id)?;
     let sandbox_id = match body.id {
         Some(id) => id,
         None => generate_sandbox_id()?,
@@ -853,7 +853,7 @@ async fn delete_snapshot(
     headers: HeaderMap,
     Path(id): Path<SnapshotId>,
 ) -> Result<Json<DeleteSnapshotResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     state.engine.delete_snapshot(&id, Some(&owner)).await?;
     Ok(Json(DeleteSnapshotResponse {
         snapshot_id: id,
@@ -866,15 +866,18 @@ async fn reconcile(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<ReconcileReport>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let report = state.engine.reconcile(owner.as_ref()).await?;
     Ok(Json(report))
 }
 
-fn extract_owner(headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
+/// Reads the single `X-Fleet-Owner` header. When it is absent, an authenticated request (the
+/// server has an API token, so the Bearer check already passed) falls back to the operator's
+/// `--default-owner`; an explicit header always wins (ADR 0009).
+fn extract_owner(state: &ServerState, headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
     let mut values = headers.get_all(OWNER_HEADER).iter();
     let Some(raw) = values.next() else {
-        return Ok(None);
+        return Ok(state.default_owner_for_authenticated());
     };
     if values.next().is_some() {
         return Err(ApiError::bad_request(
@@ -887,24 +890,29 @@ fn extract_owner(headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
     Ok(Some(OwnerId::new(s)?))
 }
 
-pub(crate) fn require_owner(headers: &HeaderMap) -> Result<OwnerId, ApiError> {
-    extract_owner(headers)?.ok_or_else(|| {
+pub(crate) fn require_owner(state: &ServerState, headers: &HeaderMap) -> Result<OwnerId, ApiError> {
+    extract_owner(state, headers)?.ok_or_else(|| {
         ApiError::bad_request("X-Fleet-Owner header is required for owner-scoped operations")
     })
 }
 
-fn resolve_collection_owner(headers: &HeaderMap, all: bool) -> Result<Option<OwnerId>, ApiError> {
+fn resolve_collection_owner(
+    state: &ServerState,
+    headers: &HeaderMap,
+    all: bool,
+) -> Result<Option<OwnerId>, ApiError> {
     if all {
         return Ok(None);
     }
-    Ok(Some(require_owner(headers)?))
+    Ok(Some(require_owner(state, headers)?))
 }
 
 fn resolve_owner_for_create(
+    state: &ServerState,
     headers: &HeaderMap,
     body_owner: Option<OwnerId>,
 ) -> Result<OwnerId, ApiError> {
-    let header_owner = extract_owner(headers)?;
+    let header_owner = extract_owner(state, headers)?;
     match (header_owner, body_owner) {
         (Some(hdr), Some(explicit)) if hdr != explicit => Err(ApiError::bad_request(
             "X-Fleet-Owner header must match request body owner_id",
