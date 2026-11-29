@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, SandboxRecord, SandboxState, Snapshot, SnapshotStore, StoredRuntimeConfig, VmHandle,
+    CoreError, EventLog, NewEvent, SandboxEvent, SandboxRecord, SandboxState, Snapshot,
+    SnapshotStore, StoredRuntimeConfig, VmHandle,
 };
 use fleet_proto::{OwnerId, SandboxId, SnapshotId};
 use tokio::sync::RwLock;
@@ -101,6 +102,7 @@ pub fn apply_lease_change(record: &mut SandboxRecord, change: LeaseChange, now_m
 pub struct InMemorySandboxStore {
     entries: RwLock<HashMap<SandboxId, StoredSandbox>>,
     snapshots: RwLock<HashMap<SnapshotId, Snapshot>>,
+    events: RwLock<std::collections::VecDeque<SandboxEvent>>,
 }
 
 impl InMemorySandboxStore {
@@ -226,6 +228,46 @@ impl SandboxStore for InMemorySandboxStore {
     async fn remove(&self, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
         let mut guard = self.entries.write().await;
         Ok(guard.remove(id))
+    }
+}
+
+/// Events retained by the in-memory log; mirrors the SQLite store's bound.
+const MAX_MEMORY_EVENTS: usize = 5_000;
+
+#[async_trait]
+impl EventLog for InMemorySandboxStore {
+    async fn record_event(&self, event: NewEvent) -> Result<(), CoreError> {
+        let mut guard = self.events.write().await;
+        let id = guard.back().map_or(0, |e| e.id) + 1;
+        if guard.len() == MAX_MEMORY_EVENTS {
+            guard.pop_front();
+        }
+        guard.push_back(SandboxEvent {
+            id,
+            at_ms: event.at_ms,
+            owner_id: event.owner_id,
+            kind: event.kind,
+            subject: event.subject,
+            message: event.message,
+        });
+        Ok(())
+    }
+
+    async fn list_events(
+        &self,
+        owner: Option<&OwnerId>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SandboxEvent>, CoreError> {
+        let guard = self.events.read().await;
+        let mut matching: Vec<SandboxEvent> = guard
+            .iter()
+            .filter(|e| owner.is_none_or(|o| &e.owner_id == o) && e.id > after_id.unwrap_or(0))
+            .cloned()
+            .collect();
+        let excess = matching.len().saturating_sub(limit);
+        matching.drain(..excess);
+        Ok(matching)
     }
 }
 

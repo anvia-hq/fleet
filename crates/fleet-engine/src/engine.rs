@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use fleet_core::{
-    BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ForkOptions,
-    ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, SandboxConfig,
-    SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore,
-    StorageDriver, StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
-    WorkspaceMountMode,
+    BackendAbiVersion, Clock, CoreError, EgressPolicy, EventKind, EventLog, ExecChunkSink,
+    ExecOutcome, ForkOptions, ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver,
+    NewEvent, PtySession, ResourceLimits, SandboxConfig, SandboxEvent, SandboxRecord,
+    SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore, StorageDriver,
+    StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -54,11 +54,20 @@ pub struct LeaseUpdate {
     pub touch: bool,
 }
 
+/// A sandbox record plus the non-secret limits persisted for it, for read-only monitoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxOverview {
+    pub record: SandboxRecord,
+    /// `None` for rows created before limits were persisted.
+    pub limits: Option<ResourceLimits>,
+}
+
 /// Core runtime orchestrator shared by `fleet-cli` and future `fleet-server`.
 pub struct FleetEngine {
     driver: Arc<dyn VmDriver>,
     store: Arc<dyn SandboxStore>,
     snapshots: Arc<dyn SnapshotStore>,
+    events: Arc<dyn EventLog>,
     storage: Option<Arc<dyn StorageDriver>>,
     network: Option<Arc<dyn NetworkDriver>>,
     clock: Arc<dyn Clock>,
@@ -72,6 +81,7 @@ impl FleetEngine {
         Self {
             driver,
             snapshots: store.clone(),
+            events: store.clone(),
             store,
             storage: None,
             network: None,
@@ -89,6 +99,7 @@ impl FleetEngine {
         Self {
             driver,
             snapshots: store.clone(),
+            events: store.clone(),
             store,
             storage: None,
             network: None,
@@ -105,11 +116,12 @@ impl FleetEngine {
         clock: Arc<dyn Clock>,
     ) -> Self
     where
-        S: SandboxStore + SnapshotStore + 'static,
+        S: SandboxStore + SnapshotStore + EventLog + 'static,
     {
         Self {
             driver,
             snapshots: store.clone(),
+            events: store.clone(),
             store,
             storage: Some(storage),
             network: None,
@@ -131,6 +143,31 @@ impl FleetEngine {
     pub fn with_network(mut self, network: Arc<dyn NetworkDriver>) -> Self {
         self.network = Some(network);
         self
+    }
+
+    /// Best-effort activity log write: a failing log must never fail the operation it describes.
+    async fn emit(
+        &self,
+        owner: &OwnerId,
+        kind: EventKind,
+        subject: &str,
+        message: impl Into<String>,
+    ) {
+        let event = NewEvent::new(self.clock.now_ms(), owner.clone(), kind, subject, message);
+        if let Err(err) = self.events.record_event(event).await {
+            warn!(error = %err, %kind, subject, "failed to record activity event");
+        }
+    }
+
+    /// Most recent activity events (oldest first), optionally only those after `after_id`.
+    /// Read-only; safe to poll from a dashboard.
+    pub async fn list_events(
+        &self,
+        owner: Option<&OwnerId>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SandboxEvent>, CoreError> {
+        self.events.list_events(owner, after_id, limit).await
     }
 
     #[must_use]
@@ -211,7 +248,7 @@ impl FleetEngine {
             match prepared {
                 Ok(rootfs) => entry.record.rootfs_path = Some(rootfs),
                 Err(err) => {
-                    self.mark_create_failed(&mut entry).await;
+                    self.mark_create_failed(&mut entry, &err).await;
                     if matches!(err, CoreError::ImageNotFound(_)) {
                         // A missing image is a caller error that is fixed by pulling; do not leave a
                         // Failed record behind that blocks retrying with the same ID.
@@ -223,7 +260,7 @@ impl FleetEngine {
             match storage.fork_workspace(&config).await {
                 Ok(fork_path) => entry.record.workspace_fork_path = fork_path,
                 Err(err) => {
-                    self.mark_create_failed(&mut entry).await;
+                    self.mark_create_failed(&mut entry, &err).await;
                     return Err(err);
                 }
             }
@@ -238,7 +275,7 @@ impl FleetEngine {
                 {
                     Ok(base) => entry.record.workspace_path = base,
                     Err(err) => {
-                        self.mark_create_failed(&mut entry).await;
+                        self.mark_create_failed(&mut entry, &err).await;
                         return Err(err);
                     }
                 }
@@ -266,24 +303,25 @@ impl FleetEngine {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.mark_create_failed(&mut entry).await;
+                    self.mark_create_failed(&mut entry, &err).await;
                     return Err(err);
                 }
             }
         } else if requires_network {
-            self.mark_create_failed(&mut entry).await;
-            return Err(CoreError::Network(
+            let err = CoreError::Network(
                 "egress allowlist or secret bindings require a configured NetworkDriver".into(),
-            ));
+            );
+            self.mark_create_failed(&mut entry, &err).await;
+            return Err(err);
         }
 
         let mut restore_memory: Option<MemoryRestoreSpec> = None;
         if let Some((snap_id, expected_digest)) = memory_restore_source {
             let Some(storage) = &self.storage else {
-                self.mark_create_failed(&mut entry).await;
-                return Err(CoreError::Storage(
-                    "memory restore requires a configured StorageDriver".into(),
-                ));
+                let err =
+                    CoreError::Storage("memory restore requires a configured StorageDriver".into());
+                self.mark_create_failed(&mut entry, &err).await;
+                return Err(err);
             };
             match storage
                 .prepare_memory_restore(&snap_id, &config.id, &expected_digest)
@@ -291,14 +329,14 @@ impl FleetEngine {
             {
                 Ok(Some(spec)) => restore_memory = Some(spec),
                 Ok(None) => {
-                    self.mark_create_failed(&mut entry).await;
-                    return Err(CoreError::Storage(format!(
-                        "memory snapshot '{}' files are missing on disk",
-                        snap_id
-                    )));
+                    let err = CoreError::Storage(format!(
+                        "memory snapshot '{snap_id}' files are missing on disk"
+                    ));
+                    self.mark_create_failed(&mut entry, &err).await;
+                    return Err(err);
                 }
                 Err(err) => {
-                    self.mark_create_failed(&mut entry).await;
+                    self.mark_create_failed(&mut entry, &err).await;
                     return Err(err);
                 }
             }
@@ -364,16 +402,29 @@ impl FleetEngine {
                     return Err(err);
                 }
                 info!(sandbox_id = %entry.record.id, driver = %entry.record.driver, "sandbox started");
+                let origin = match &entry.record.source {
+                    SandboxSource::Image { reference } => format!("image {reference}"),
+                    SandboxSource::Snapshot { snapshot_id } => {
+                        format!("forked from snapshot {snapshot_id}")
+                    }
+                };
+                self.emit(
+                    &entry.record.owner_id,
+                    EventKind::SandboxCreated,
+                    entry.record.id.as_str(),
+                    format!("{origin} on {}", entry.record.driver),
+                )
+                .await;
                 Ok(entry.record)
             }
             Err(err) => {
-                self.mark_create_failed(&mut entry).await;
+                self.mark_create_failed(&mut entry, &err).await;
                 Err(err)
             }
         }
     }
 
-    async fn mark_create_failed(&self, entry: &mut StoredSandbox) {
+    async fn mark_create_failed(&self, entry: &mut StoredSandbox, cause: &CoreError) {
         if let Some(network) = &self.network {
             let _ = network.detach(&entry.record.id).await;
         }
@@ -390,6 +441,18 @@ impl FleetEngine {
         entry.record.control_socket = None;
         entry.handle = None;
         let _ = self.store.update(entry.clone()).await;
+        warn!(sandbox_id = %entry.record.id, error = %cause, "sandbox create failed");
+        // A missing image is a caller error fixed by pulling, and its record is removed right
+        // after this call, so it is not an alert-worthy event about a sandbox that will not exist.
+        if !matches!(cause, CoreError::ImageNotFound(_)) {
+            self.emit(
+                &entry.record.owner_id,
+                EventKind::SandboxFailed,
+                entry.record.id.as_str(),
+                format!("create failed: {}", failure_class(cause)),
+            )
+            .await;
+        }
     }
 
     /// Lightweight checkout probe used by `WarmPool`: verifies the sandbox is `Running`,
@@ -438,6 +501,22 @@ impl FleetEngine {
     pub async fn list(&self, owner: Option<&OwnerId>) -> Result<Vec<SandboxRecord>, CoreError> {
         let entries = self.store.list(owner).await?;
         Ok(entries.into_iter().map(|e| e.record).collect())
+    }
+
+    /// Read-only monitoring view: each sandbox record with its persisted resource limits (when
+    /// known). Never mutates state, so it is safe to poll from a dashboard.
+    pub async fn list_overview(
+        &self,
+        owner: Option<&OwnerId>,
+    ) -> Result<Vec<SandboxOverview>, CoreError> {
+        let entries = self.store.list(owner).await?;
+        Ok(entries
+            .into_iter()
+            .map(|e| SandboxOverview {
+                limits: e.config.map(|c| c.limits),
+                record: e.record,
+            })
+            .collect())
     }
 
     pub async fn exec(
@@ -690,6 +769,20 @@ impl FleetEngine {
         }
 
         if let Ok(ref snap) = result {
+            self.emit(
+                &snap.owner_id,
+                EventKind::SnapshotCreated,
+                snap.id.as_str(),
+                format!(
+                    "from {sandbox_id}, {}",
+                    if snap.memory.is_some() {
+                        "disk + memory"
+                    } else {
+                        "disk"
+                    }
+                ),
+            )
+            .await;
             info!(
                 sandbox_id = %sandbox_id,
                 snapshot_id = %snap.id,
@@ -809,14 +902,20 @@ impl FleetEngine {
         let _ = self.get_snapshot(id, owner).await?;
         // Remove DB row first (atomically enforces SnapshotInUse for memory snapshots a live VM maps)
         // so a rejected deletion never removes on-disk snapshot files.
-        let removed = self.snapshots.remove_snapshot(id).await?;
-        if removed.is_none() {
+        let Some(removed) = self.snapshots.remove_snapshot(id).await? else {
             return Err(CoreError::SnapshotNotFound(id.clone()));
-        }
+        };
         if let Some(storage) = &self.storage {
             storage.delete_snapshot(id).await?;
         }
         info!(snapshot_id = %id, "snapshot deleted");
+        self.emit(
+            &removed.owner_id,
+            EventKind::SnapshotDeleted,
+            id.as_str(),
+            "deleted",
+        )
+        .await;
         Ok(())
     }
 
@@ -900,9 +999,30 @@ impl FleetEngine {
         id: &SandboxId,
         owner: Option<&OwnerId>,
     ) -> Result<SandboxRecord, CoreError> {
+        let (record, changed) = self.stop_inner(id, owner).await?;
+        if changed {
+            self.emit(
+                &record.owner_id,
+                EventKind::SandboxStopped,
+                id.as_str(),
+                "stopped on request",
+            )
+            .await;
+        }
+        Ok(record)
+    }
+
+    /// Stops a sandbox without logging a `SandboxStopped` event; returns whether it actually
+    /// stopped (`false` when it already was). The reaper uses this so a reap is logged once, as
+    /// `SandboxReaped`, rather than also as a user stop.
+    async fn stop_inner(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+    ) -> Result<(SandboxRecord, bool), CoreError> {
         let entry = self.load_owned(id, owner).await?;
         if entry.record.state == SandboxState::Stopped {
-            return Ok(entry.record);
+            return Ok((entry.record, false));
         }
 
         let Some(stopping) = self
@@ -918,7 +1038,7 @@ impl FleetEngine {
         else {
             let latest = self.load_owned(id, owner).await?;
             if latest.record.state == SandboxState::Stopped {
-                return Ok(latest.record);
+                return Ok((latest.record, false));
             }
             return Err(CoreError::UnexpectedState {
                 sandbox_id: id.clone(),
@@ -942,6 +1062,14 @@ impl FleetEngine {
                         true,
                     )
                     .await;
+                warn!(sandbox_id = %id, error = %err, "sandbox stop failed");
+                self.emit(
+                    &entry.record.owner_id,
+                    EventKind::SandboxFailed,
+                    id.as_str(),
+                    format!("stop failed: {}", failure_class(&err)),
+                )
+                .await;
                 return Err(err);
             }
         }
@@ -961,7 +1089,7 @@ impl FleetEngine {
             .await?
             .ok_or_else(|| CoreError::SandboxNotFound(id.clone()))?;
         info!(sandbox_id = %stopped.record.id, "sandbox stopped");
-        Ok(stopped.record)
+        Ok((stopped.record, true))
     }
 
     /// Boots a `Stopped` sandbox from its preserved disk and workspace (`Stopped -> Starting ->
@@ -1047,15 +1175,15 @@ impl FleetEngine {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.fail_start(id).await;
+                    self.fail_start(id, &record.owner_id, &err).await;
                     return Err(err);
                 }
             }
         } else if !matches!(stored.egress, EgressPolicy::Disabled) {
-            self.fail_start(id).await;
-            return Err(CoreError::Network(
-                "egress policy requires a configured NetworkDriver".into(),
-            ));
+            let err =
+                CoreError::Network("egress policy requires a configured NetworkDriver".into());
+            self.fail_start(id, &record.owner_id, &err).await;
+            return Err(err);
         }
 
         let (ws_path, ws_ro) = match record.workspace_mount {
@@ -1122,15 +1250,22 @@ impl FleetEngine {
                     }
                     Err(err) => {
                         let _ = self.driver.stop(&handle).await;
-                        self.fail_start(id).await;
+                        self.fail_start(id, &record.owner_id, &err).await;
                         return Err(err);
                     }
                 }
                 info!(sandbox_id = %id, driver = %starting.record.driver, "sandbox restarted");
+                self.emit(
+                    &starting.record.owner_id,
+                    EventKind::SandboxStarted,
+                    id.as_str(),
+                    format!("restarted on {}", starting.record.driver),
+                )
+                .await;
                 Ok(starting.record)
             }
             Err(err) => {
-                self.fail_start(id).await;
+                self.fail_start(id, &record.owner_id, &err).await;
                 Err(err)
             }
         }
@@ -1138,7 +1273,8 @@ impl FleetEngine {
 
     /// Marks a failed `start` as `Failed` and detaches networking. Unlike `mark_create_failed` it
     /// keeps the sandbox's disk and workspace so nothing the user built is lost before `destroy`.
-    async fn fail_start(&self, id: &SandboxId) {
+    async fn fail_start(&self, id: &SandboxId, owner: &OwnerId, cause: &CoreError) {
+        warn!(sandbox_id = %id, error = %cause, "sandbox start failed");
         if let Some(network) = &self.network {
             let _ = network.detach(id).await;
         }
@@ -1152,6 +1288,13 @@ impl FleetEngine {
                 true,
             )
             .await;
+        self.emit(
+            owner,
+            EventKind::SandboxFailed,
+            id.as_str(),
+            format!("start failed: {}", failure_class(cause)),
+        )
+        .await;
     }
 
     /// Extends or edits a sandbox's lease: a new TTL measured from now, a new idle timeout (or
@@ -1195,7 +1338,28 @@ impl FleetEngine {
             .update_lease(id, change, self.clock.now_ms())
             .await?
         {
-            Some(updated) => Ok(updated.record),
+            Some(updated) => {
+                // A bare heartbeat would flood the log, so only real lease edits are recorded.
+                if update.ttl_ms.is_some() || update.idle_timeout_ms.is_some() {
+                    let mut parts = Vec::new();
+                    if let Some(ttl) = update.ttl_ms {
+                        parts.push(format!("ttl set to {}s from now", ttl / 1000));
+                    }
+                    match update.idle_timeout_ms {
+                        Some(Some(idle)) => parts.push(format!("idle timeout {}s", idle / 1000)),
+                        Some(None) => parts.push("idle reaping disabled".to_string()),
+                        None => {}
+                    }
+                    self.emit(
+                        &updated.record.owner_id,
+                        EventKind::LeaseUpdated,
+                        id.as_str(),
+                        parts.join(", "),
+                    )
+                    .await;
+                }
+                Ok(updated.record)
+            }
             None => {
                 let latest = self.load_owned(id, owner).await.unwrap_or(entry);
                 Err(CoreError::UnexpectedState {
@@ -1262,6 +1426,13 @@ impl FleetEngine {
         }
         self.store.remove(id).await?;
         info!(sandbox_id = %id, "sandbox destroyed");
+        self.emit(
+            &entry.record.owner_id,
+            EventKind::SandboxDestroyed,
+            id.as_str(),
+            "destroyed",
+        )
+        .await;
         Ok(())
     }
 
@@ -1299,6 +1470,13 @@ impl FleetEngine {
                             }
                             unlink_stale_socket(entry.record.control_socket.as_deref()).await;
                             warn!(sandbox_id = %entry.record.id, "reconciler detected dead sandbox");
+                            self.emit(
+                                &entry.record.owner_id,
+                                EventKind::SandboxFailed,
+                                entry.record.id.as_str(),
+                                "VM process is no longer running",
+                            )
+                            .await;
                             report.marked_failed.push(entry.record.id);
                         }
                         continue;
@@ -1307,7 +1485,31 @@ impl FleetEngine {
                     if entry.record.is_expired(now) {
                         warn!(sandbox_id = %entry.record.id, "reconciler reaping expired sandbox");
                         let id = entry.record.id.clone();
-                        if self.stop(&id, owner).await.is_ok() {
+                        let reason = if now
+                            >= entry
+                                .record
+                                .created_at_ms
+                                .saturating_add(entry.record.ttl_ms)
+                        {
+                            "ttl expired".to_string()
+                        } else {
+                            format!(
+                                "idle for {}s",
+                                now.saturating_sub(entry.record.last_active_at_ms) / 1000
+                            )
+                        };
+                        if let Ok((_, changed)) = self.stop_inner(&id, owner).await {
+                            // When a user's stop won the race it already logged `sandbox_stopped`;
+                            // logging a reap too would describe one stop twice.
+                            if changed {
+                                self.emit(
+                                    &entry.record.owner_id,
+                                    EventKind::SandboxReaped,
+                                    id.as_str(),
+                                    reason,
+                                )
+                                .await;
+                            }
                             report.reaped_expired.push(id);
                         }
                     }
@@ -1353,6 +1555,13 @@ impl FleetEngine {
                                 stuck_state = %entry.record.state,
                                 "reconciler recovered stuck transitional sandbox"
                             );
+                            self.emit(
+                                &entry.record.owner_id,
+                                EventKind::SandboxFailed,
+                                entry.record.id.as_str(),
+                                format!("stuck in {}", entry.record.state),
+                            )
+                            .await;
                             report.marked_failed.push(entry.record.id);
                         }
                     }
@@ -1390,6 +1599,21 @@ impl FleetEngine {
             }
         }
         Ok(entry)
+    }
+}
+
+/// Coarse, path-free failure label for activity events. The full error (which can embed host
+/// paths or text supplied by the shim) goes to `tracing` only, because events are stored durably
+/// and shown to other owners (ADR 0012).
+fn failure_class(err: &CoreError) -> &'static str {
+    match err {
+        CoreError::ImageNotFound(_) => "image not found",
+        CoreError::Network(_) => "network setup failed",
+        CoreError::Storage(_) => "storage error",
+        CoreError::Driver(_) => "VM driver error",
+        CoreError::UnsupportedCapability(_) => "unsupported capability",
+        CoreError::InvalidConfig(_) => "invalid configuration",
+        _ => "internal error",
     }
 }
 
@@ -2007,6 +2231,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_overview_pairs_records_with_limits_and_never_mutates() -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let alice = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_view", "alice")?;
+        cfg.limits.memory_mib = 768;
+        engine.create(cfg).await?;
+        test_config("sbx_other", "bob")
+            .map(|c| engine.create(c))?
+            .await?;
+
+        // Polling must not count as activity or touch the lease.
+        clock.advance_ms(5_000);
+        let before = engine.list(None).await?;
+        let overview = engine.list_overview(Some(&alice)).await?;
+        let after = engine.list(None).await?;
+        assert_eq!(before, after);
+
+        assert_eq!(overview.len(), 1);
+        assert_eq!(overview[0].record.id.as_str(), "sbx_view");
+        assert_eq!(overview[0].limits.as_ref().map(|l| l.memory_mib), Some(768));
+        assert_eq!(engine.list_overview(None).await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn activity_log_records_lifecycle_once_per_action_and_scopes_by_owner()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let alice = OwnerId::new("alice")?;
+        let bob = OwnerId::new("bob")?;
+        let mut cfg = test_config("sbx_log", "alice")?;
+        cfg.ttl_ms = 30_000;
+        engine.create(cfg).await?;
+        engine.create(test_config("sbx_bob", "bob")?).await?;
+        let id = SandboxId::new("sbx_log")?;
+
+        // A bare heartbeat is not logged; a real lease edit is.
+        engine
+            .update_lease(
+                &id,
+                Some(&alice),
+                LeaseUpdate {
+                    touch: true,
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        engine
+            .update_lease(
+                &id,
+                Some(&alice),
+                LeaseUpdate {
+                    idle_timeout_ms: Some(None),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+
+        engine.stop(&id, Some(&alice)).await?;
+        // Stopping a stopped sandbox is a no-op and must not log again.
+        engine.stop(&id, Some(&alice)).await?;
+        engine.start(&id, Some(&alice)).await?;
+
+        // The reaper logs one reap with its reason, not an extra user stop.
+        clock.advance_ms(31_000);
+        let report = engine.reconcile(Some(&alice)).await?;
+        assert_eq!(report.reaped_expired, vec![id.clone()]);
+        engine.destroy(&id, Some(&alice), false).await?;
+
+        let kinds: Vec<EventKind> = engine
+            .list_events(Some(&alice), None, 100)
+            .await?
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::SandboxCreated,
+                EventKind::LeaseUpdated,
+                EventKind::SandboxStopped,
+                EventKind::SandboxStarted,
+                EventKind::SandboxReaped,
+                EventKind::SandboxDestroyed,
+            ]
+        );
+
+        let all = engine.list_events(None, None, 100).await?;
+        assert_eq!(all.len(), 7);
+        assert!(all.windows(2).all(|w| w[0].id < w[1].id));
+        let bob_events = engine.list_events(Some(&bob), None, 100).await?;
+        assert_eq!(bob_events.len(), 1);
+        assert_eq!(bob_events[0].subject, "sbx_bob");
+
+        let reap = all
+            .iter()
+            .find(|e| e.kind == EventKind::SandboxReaped)
+            .map(|e| e.message.as_str());
+        assert_eq!(reap, Some("ttl expired"));
+
+        // `after_id` returns only newer events; `limit` keeps the most recent ones.
+        let cursor = all[all.len() - 3].id;
+        assert_eq!(engine.list_events(None, Some(cursor), 100).await?.len(), 2);
+        let tail = engine.list_events(None, None, 2).await?;
+        assert_eq!(
+            tail.last().map(|e| e.kind),
+            Some(EventKind::SandboxDestroyed)
+        );
+        assert_eq!(tail.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_is_logged_and_does_not_leak_into_other_owners() -> Result<(), CoreError>
+    {
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            Arc::new(FixedClock::new(5_000)),
+        );
+        let mut cfg = test_config("sbx_bad", "alice")?;
+        cfg.egress = EgressPolicy::Allowlist {
+            hosts: vec!["example.com".into()],
+        };
+        // No NetworkDriver is configured, so a non-disabled egress policy must fail the boot.
+        assert!(engine.create(cfg).await.is_err());
+
+        let events = engine.list_events(None, None, 10).await?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::SandboxFailed);
+        assert!(events[0].kind.is_alert());
+        assert_eq!(events[0].message, "create failed: network setup failed");
+        assert!(!events[0].message.contains("NetworkDriver"));
+        let bob = OwnerId::new("bob")?;
+        assert!(engine.list_events(Some(&bob), None, 10).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn start_refuses_sandboxes_that_had_secrets_or_are_not_stopped() -> Result<(), CoreError>
     {
         let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
@@ -2282,6 +2655,8 @@ mod tests {
         // No Failed record and no empty rootfs directory are left behind.
         assert!(engine.list(None).await?.is_empty());
         assert!(!tmp.0.join("store/sandboxes/sbx_no_image/rootfs").exists());
+        // A fixable caller error is not logged as an alert about a sandbox that does not exist.
+        assert!(engine.list_events(None, None, 10).await?.is_empty());
 
         // Once the image exists, the same sandbox ID can be created.
         storage.install_empty_image("ghcr.io/fleet/dev:latest")?;

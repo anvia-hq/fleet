@@ -18,6 +18,8 @@ Before making an architectural, storage, protocol, security, or tooling change, 
 | [0008](./0008-mcp-stdio-server-over-in-process-router.md) | MCP stdio server as a thin adapter over the in-process `fleet-server` router | Accepted | 2026-11-29 |
 | [0009](./0009-opt-in-egress-modes-and-operator-internal-allowlist.md) | Opt-in unrestricted egress, long-lived tunnels, and an operator internal-host allowlist | Accepted | 2026-11-29 |
 | [0010](./0010-sandbox-provider-lifecycle-primitives.md) | Restartable sandboxes, lease updates, independent snapshots, and fail-closed images | Accepted | 2026-11-29 |
+| [0011](./0011-fleet-top-read-only-tui-monitor.md) | `fleet top` read-only terminal monitor | Accepted | 2026-11-29 |
+| [0012](./0012-activity-event-log.md) | Append-only activity event log | Accepted | 2026-11-29 |
 
 ## Lifecycle Rules
 

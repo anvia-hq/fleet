@@ -1,4 +1,5 @@
 mod terminal;
+mod top;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -269,6 +270,34 @@ enum Command {
 
         #[arg(long)]
         all: bool,
+    },
+
+    /// Show recent activity: creates, stops, lease changes, reaps, failures, and snapshots.
+    Events {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        /// Show every owner's events instead of only the current owner's.
+        #[arg(long)]
+        all: bool,
+
+        /// How many of the most recent events to show.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+
+    /// Live read-only dashboard of sandboxes, snapshots, and per-VM CPU/memory (like btop).
+    Top {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        /// Show every owner's sandboxes instead of only the current owner's.
+        #[arg(long)]
+        all: bool,
+
+        /// Refresh interval in milliseconds (minimum 250).
+        #[arg(long, default_value_t = 2000)]
+        interval_ms: u64,
     },
 
     /// Show file changes made inside a sandbox's CoW workspace fork.
@@ -1091,6 +1120,45 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Events { owner, all, limit } => {
+            let filter = if all {
+                None
+            } else {
+                Some(resolve_owner(owner)?)
+            };
+            let events = engine.list_events(filter.as_ref(), None, limit).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&events)?);
+            } else if events.is_empty() {
+                println!("no activity");
+            } else {
+                for e in events {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        format_utc(e.at_ms),
+                        e.kind,
+                        e.subject,
+                        e.owner_id,
+                        e.message
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Top {
+            owner,
+            all,
+            interval_ms,
+        } => {
+            let filter = if all {
+                None
+            } else {
+                Some(resolve_owner(owner)?)
+            };
+            let interval = std::time::Duration::from_millis(interval_ms.max(top::MIN_INTERVAL_MS));
+            top::run(&engine, filter, interval).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Diff { sandbox_id, owner } => {
             let owner = resolve_owner(owner)?;
             let diff = engine.diff(&sandbox_id, Some(&owner)).await?;
@@ -1390,6 +1458,27 @@ fn build_engine(
     )
 }
 
+/// Formats epoch milliseconds as `YYYY-MM-DD HH:MM:SS` UTC (civil-from-days, no date dependency).
+fn format_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let z = i64::try_from(days).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
 fn default_data_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
@@ -1585,6 +1674,14 @@ fn parse_secret_spec(raw: &str) -> Result<(String, Vec<String>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_epoch_millis_as_utc_across_leap_years_and_month_ends() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00");
+        assert_eq!(format_utc(1_709_251_199_000), "2024-02-29 23:59:59");
+        assert_eq!(format_utc(1_798_761_599_999), "2026-12-31 23:59:59");
+    }
 
     #[test]
     fn sanitizes_dotted_usernames_for_owner_id() -> Result<(), Box<dyn std::error::Error>> {

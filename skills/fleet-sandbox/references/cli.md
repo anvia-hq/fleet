@@ -21,6 +21,8 @@ Add `--json` to any command for a structured result. Use `--ndjson` on `exec` fo
 | `fleet snapshot ls` / `snapshot rm <snap>` | List and remove snapshots. |
 | `fleet fork <snap> --id <new>` | New sandbox from a snapshot (`--require-memory` to fail closed). |
 | `fleet ls [--all]` | List sandboxes. |
+| `fleet events [--all] [--owner O] [--limit N]` | Recent activity: creates, stops, lease edits, reaps (with reason), failures, snapshots. Shared across CLI, server, and MCP. |
+| `fleet top [--all] [--owner O] [--interval-ms N]` | Live read-only dashboard (sandboxes, snapshots, per-VM host CPU/memory). Interactive terminals only; scripts should use `fleet ls --json`. |
 | `fleet stop <id>` / `fleet start <id>` / `fleet rm <id>` | Stop; start a stopped sandbox again (not for sandboxes created with secrets); destroy. |
 | `fleet extend <id> [--ttl-ms N] [--idle-timeout-ms N \| --no-idle-timeout] [--touch]` | Extend the lease: TTL measured from now, idle timeout, or heartbeat. |
 | `fleet reap` | Reconcile dead VMs and expire TTL/idle sandboxes. |

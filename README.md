@@ -116,9 +116,14 @@ fleet snapshot create agent-1 --id before-refactor
 fleet fork before-refactor --id agent-2
 fleet diff agent-2
 
+# Watch everything live: states, leases, and per-VM host CPU and memory (read-only)
+fleet top --all
+
 # Clean up
 fleet stop agent-1 && fleet rm agent-1
 ```
+
+`fleet top` is a `btop`-style dashboard. It only reads state, so watching never changes or reaps a sandbox. Use `Tab` to switch between sandboxes, snapshots, and recent activity, `?` for keys, and `q` to quit. `fleet events` prints the same activity (creates, stops, lease changes, reaps with their reason, failures) for scripts and `--json`.
 
 ## Interfaces
 
