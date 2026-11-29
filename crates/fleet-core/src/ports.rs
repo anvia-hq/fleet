@@ -129,8 +129,12 @@ pub trait StorageDriver: Send + Sync {
         snapshot_id: &SnapshotId,
     ) -> Result<SnapshotDiskOutcome, CoreError>;
 
-    async fn snapshot_workspace_path(
+    /// Gives a sandbox forked from `snapshot_id` its own CoW copy of the snapshot's workspace to
+    /// diff and export against, so deleting the snapshot later cannot break those operations.
+    /// Returns `None` when the snapshot has no workspace.
+    async fn anchor_snapshot_workspace(
         &self,
+        sandbox_id: &SandboxId,
         snapshot_id: &SnapshotId,
     ) -> Result<Option<String>, CoreError>;
 

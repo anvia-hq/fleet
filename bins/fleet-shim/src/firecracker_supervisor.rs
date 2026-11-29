@@ -740,7 +740,20 @@ async fn stage_cold_boot_rootfs(
         return copy_private_file(base, dst, false).await;
     };
     if tokio::fs::symlink_metadata(persistent).await.is_err() {
-        copy_private_file(base, persistent, false).await?;
+        // Seed through a temp file and rename so a crash or full disk mid-copy can never leave a
+        // truncated image that every later start would boot.
+        let mut tmp_name = persistent.as_os_str().to_os_string();
+        tmp_name.push(".seeding");
+        let tmp = PathBuf::from(tmp_name);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        if let Err(err) = copy_private_file(base, &tmp, false).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, persistent).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
     }
     link_private_restore_rootfs(persistent, dst).await
 }
@@ -1056,6 +1069,22 @@ mod tests {
         let dst_2 = workdir_2.join("rootfs.ext4");
         stage_cold_boot_rootfs(&base, Some(&persistent), &dst_2).await?;
         assert_eq!(std::fs::read(&dst_2)?, b"guest-wrote-this");
+
+        // A failed seeding (missing base image) leaves neither a truncated image nor a temp file
+        // behind, so a later start cannot boot garbage.
+        let bad_persistent = tmp.join("never-seeded.ext4");
+        let dst_bad = tmp.join("bad.ext4");
+        assert!(
+            stage_cold_boot_rootfs(
+                &tmp.join("missing-base.ext4"),
+                Some(&bad_persistent),
+                &dst_bad
+            )
+            .await
+            .is_err()
+        );
+        assert!(!bad_persistent.exists());
+        assert!(!tmp.join("never-seeded.ext4.seeding").exists());
 
         // Without a persistent image the base image is copied, never linked.
         let dst_3 = tmp.join("plain.ext4");

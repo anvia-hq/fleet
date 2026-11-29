@@ -543,6 +543,64 @@ const SNAPSHOT_COLUMNS: &str = "id, workspace_id, owner_id, parent_id, disk_dige
     disk_size_bytes, workspace_digest, workspace_size_bytes, memory_digest, memory_size_bytes, \
     backend_driver, backend_abi, created_at_ms";
 
+fn write_sandbox_row(conn: &Connection, entry: &StoredSandbox) -> Result<usize, CoreError> {
+    let source_json = serde_json::to_string(&entry.record.source)
+        .map_err(|e| CoreError::Storage(format!("serialize source failed: {e}")))?;
+    let config_json = config_to_json(entry.config.as_ref())?;
+    let changed = conn
+        .execute(
+            "UPDATE sandboxes SET
+                        workspace_id = ?2,
+                        owner_id = ?3,
+                        source_json = ?4,
+                        state = ?5,
+                        driver = ?6,
+                        shim_pid = ?7,
+                        control_socket = ?8,
+                        rootfs_path = ?9,
+                        workspace_path = ?10,
+                        workspace_mount = ?11,
+                        workspace_fork_path = ?12,
+                        parent_snapshot = ?13,
+                        default_exec_timeout_ms = ?14,
+                        state_updated_at_ms = ?15,
+                        created_at_ms = ?16,
+                        last_active_at_ms = ?17,
+                        ttl_ms = ?18,
+                        idle_timeout_ms = ?19,
+                        config_json = ?20
+                     WHERE id = ?1",
+            params![
+                entry.record.id.as_str(),
+                entry.record.workspace_id.as_str(),
+                entry.record.owner_id.as_str(),
+                source_json,
+                state_to_str(entry.record.state),
+                entry.record.driver,
+                entry.record.shim_pid.map(i64::from),
+                entry.record.control_socket,
+                entry.record.rootfs_path,
+                entry.record.workspace_path,
+                mount_to_str(entry.record.workspace_mount),
+                entry.record.workspace_fork_path,
+                entry
+                    .record
+                    .parent_snapshot
+                    .as_ref()
+                    .map(SnapshotId::as_str),
+                u64_to_i64(entry.default_exec_timeout_ms, "default_exec_timeout_ms")?,
+                u64_to_i64(entry.state_updated_at_ms, "state_updated_at_ms")?,
+                u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
+                u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
+                u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
+                u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
+                config_json,
+            ],
+        )
+        .map_err(|err| CoreError::Storage(format!("update sandbox failed: {err}")))?;
+    Ok(changed)
+}
+
 fn fetch_one(conn: &Connection, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
     let sql = format!("SELECT {SELECT_COLUMNS} FROM sandboxes WHERE id = ?1");
     let mut stmt = conn
@@ -635,64 +693,31 @@ impl SandboxStore for SqliteSandboxStore {
 
     async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError> {
         self.with_conn(move |conn| {
-            let source_json = serde_json::to_string(&entry.record.source)
-                .map_err(|e| CoreError::Storage(format!("serialize source failed: {e}")))?;
-            let config_json = config_to_json(entry.config.as_ref())?;
-            let changed = conn
-                .execute(
-                    "UPDATE sandboxes SET
-                        workspace_id = ?2,
-                        owner_id = ?3,
-                        source_json = ?4,
-                        state = ?5,
-                        driver = ?6,
-                        shim_pid = ?7,
-                        control_socket = ?8,
-                        rootfs_path = ?9,
-                        workspace_path = ?10,
-                        workspace_mount = ?11,
-                        workspace_fork_path = ?12,
-                        parent_snapshot = ?13,
-                        default_exec_timeout_ms = ?14,
-                        state_updated_at_ms = ?15,
-                        created_at_ms = ?16,
-                        last_active_at_ms = ?17,
-                        ttl_ms = ?18,
-                        idle_timeout_ms = ?19,
-                        config_json = ?20
-                     WHERE id = ?1",
-                    params![
-                        entry.record.id.as_str(),
-                        entry.record.workspace_id.as_str(),
-                        entry.record.owner_id.as_str(),
-                        source_json,
-                        state_to_str(entry.record.state),
-                        entry.record.driver,
-                        entry.record.shim_pid.map(i64::from),
-                        entry.record.control_socket,
-                        entry.record.rootfs_path,
-                        entry.record.workspace_path,
-                        mount_to_str(entry.record.workspace_mount),
-                        entry.record.workspace_fork_path,
-                        entry
-                            .record
-                            .parent_snapshot
-                            .as_ref()
-                            .map(SnapshotId::as_str),
-                        u64_to_i64(entry.default_exec_timeout_ms, "default_exec_timeout_ms")?,
-                        u64_to_i64(entry.state_updated_at_ms, "state_updated_at_ms")?,
-                        u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
-                        u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
-                        u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
-                        u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
-                        config_json,
-                    ],
-                )
-                .map_err(|err| CoreError::Storage(format!("update sandbox failed: {err}")))?;
-            if changed == 0 {
+            if write_sandbox_row(conn, &entry)? == 0 {
                 return Err(CoreError::SandboxNotFound(entry.record.id));
             }
             Ok(())
+        })
+        .await
+    }
+
+    async fn update_if_state(
+        &self,
+        entry: StoredSandbox,
+        expected: SandboxState,
+    ) -> Result<bool, CoreError> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
+            let current = fetch_one(&tx, &entry.record.id)?;
+            if current.is_none_or(|row| row.record.state != expected) {
+                return Ok(false);
+            }
+            let changed = write_sandbox_row(&tx, &entry)? > 0;
+            tx.commit()
+                .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
+            Ok(changed)
         })
         .await
     }
@@ -732,14 +757,20 @@ impl SandboxStore for SqliteSandboxStore {
                 return Ok(None);
             }
             apply_lease_change(&mut entry.record, change, now_ms);
+            // A restart grants the most recently requested TTL window, not the creation one.
+            if let (Some(ttl), Some(config)) = (change.ttl_from_now_ms, entry.config.as_mut()) {
+                config.ttl_ms = ttl;
+            }
+            let config_json = config_to_json(entry.config.as_ref())?;
             tx.execute(
                 "UPDATE sandboxes
-                 SET ttl_ms = ?1, idle_timeout_ms = ?2, last_active_at_ms = ?3
-                 WHERE id = ?4",
+                 SET ttl_ms = ?1, idle_timeout_ms = ?2, last_active_at_ms = ?3, config_json = ?4
+                 WHERE id = ?5",
                 params![
                     u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
                     u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
                     u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
+                    config_json,
                     id.as_str(),
                 ],
             )

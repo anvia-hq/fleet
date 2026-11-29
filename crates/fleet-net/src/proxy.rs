@@ -722,6 +722,17 @@ fn is_connect_port_allowed(port: u16, state: &ProxyState) -> bool {
         || state.operator.extra_connect_ports.contains(&port)
 }
 
+/// Writes and flushes `data`, giving up after `limit` so a peer that stopped reading cannot pin a
+/// tunnel (and its connection permit) forever. Returns `false` on error or timeout.
+async fn write_within<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8], limit: Duration) -> bool {
+    timeout(limit, async {
+        writer.write_all(data).await?;
+        writer.flush().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
 /// Copies bytes both ways until both directions finish, an I/O error occurs, or neither side has
 /// sent anything for `idle`. Activity in either direction resets the timer, so a WebSocket that
 /// pings stays up indefinitely while a dead peer is reaped.
@@ -743,7 +754,7 @@ where
                     let _ = b.shutdown().await;
                 }
                 Ok(n) => {
-                    if b.write_all(&buf_a[..n]).await.is_err() || b.flush().await.is_err() {
+                    if !write_within(b, &buf_a[..n], idle).await {
                         return;
                     }
                 }
@@ -754,7 +765,7 @@ where
                     let _ = a.shutdown().await;
                 }
                 Ok(n) => {
-                    if a.write_all(&buf_b[..n]).await.is_err() || a.flush().await.is_err() {
+                    if !write_within(a, &buf_b[..n], idle).await {
                         return;
                     }
                 }

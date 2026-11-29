@@ -299,20 +299,32 @@ impl StorageDriver for LocalStorageDriver {
         .map_err(|err| CoreError::Storage(format!("snapshot_disk task failed: {err}")))?
     }
 
-    async fn snapshot_workspace_path(
+    async fn anchor_snapshot_workspace(
         &self,
+        sandbox_id: &SandboxId,
         snapshot_id: &SnapshotId,
     ) -> Result<Option<String>, CoreError> {
-        let ws_dir = self.store.snapshot_dir(snapshot_id).join("workspace");
-        tokio::task::spawn_blocking(move || {
-            if ws_dir.is_dir() {
-                Ok(Some(ws_dir.to_string_lossy().into_owned()))
-            } else {
-                Ok(None)
+        let snap_ws = self.store.snapshot_dir(snapshot_id).join("workspace");
+        let base = self.store.sandbox_dir(sandbox_id).join("workspace_base");
+        tokio::task::spawn_blocking(move || -> Result<Option<String>, CoreError> {
+            if !snap_ws.is_dir() {
+                return Ok(None);
             }
+            if base.exists() {
+                fs::remove_dir_all(&base).map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed clearing workspace base '{}': {err}",
+                        base.display()
+                    ))
+                })?;
+            }
+            clone_tree(&snap_ws, &base)?;
+            Ok(Some(base.to_string_lossy().into_owned()))
         })
         .await
-        .map_err(|err| CoreError::Storage(format!("snapshot_workspace_path task failed: {err}")))?
+        .map_err(|err| {
+            CoreError::Storage(format!("anchor_snapshot_workspace task failed: {err}"))
+        })?
     }
 
     async fn prepare_memory_snapshot_staging(

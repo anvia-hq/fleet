@@ -912,7 +912,13 @@ fn resolve_owner_for_create(
     headers: &HeaderMap,
     body_owner: Option<OwnerId>,
 ) -> Result<OwnerId, ApiError> {
-    let header_owner = extract_owner(state, headers)?;
+    // The operator's default owner stands in only when the caller named no owner at all, so an
+    // explicit body `owner_id` is never rejected just because a default exists.
+    let header_owner = if body_owner.is_some() && !headers.contains_key(OWNER_HEADER) {
+        None
+    } else {
+        extract_owner(state, headers)?
+    };
     match (header_owner, body_owner) {
         (Some(hdr), Some(explicit)) if hdr != explicit => Err(ApiError::bad_request(
             "X-Fleet-Owner header must match request body owner_id",

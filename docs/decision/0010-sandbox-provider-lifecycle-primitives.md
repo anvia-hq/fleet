@@ -30,4 +30,4 @@ External orchestrators drive `fleet-server` as a sandbox provider. They stop san
 ## Consequences
 
 - **Positive:** orchestrators can stop/start, lease, fork, and delete without bookkeeping, and misconfigured images surface immediately.
-- **Negative / Trade-offs:** restart needs a fresh egress attach, so a stopped sandbox's proxy port changes; a restarted sandbox cold-boots (no live memory resume); `start` grants the creation-time TTL window, not a previously extended one; the API record's `idle_timeout_ms` is now nullable.
+- **Negative / Trade-offs:** restart needs a fresh egress attach, so a stopped sandbox's proxy port changes; a restarted sandbox cold-boots (no live memory resume); `start` grants the most recently requested TTL window (the creation TTL unless a lease update changed it); the API record's `idle_timeout_ms` is now nullable.

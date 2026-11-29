@@ -10,7 +10,7 @@
 
 ## 2. Host-Enforced Egress & SSRF Protection
 
-- Default to **no egress** or an **explicit domain allowlist**; never silently grant unrestricted host-network access.
+- Default to **no egress** or an **explicit domain allowlist**; never silently grant unrestricted host-network access. `EgressPolicy::Unrestricted` is allowed only as an explicit per-sandbox opt-in that API/MCP clients cannot use without an operator flag, never with secrets, and still behind the SSRF guard ([ADR 0009](../decision/0009-opt-in-egress-modes-and-operator-internal-allowlist.md)).
 - Resolve DNS on the host inside `fleet-net` and reject connections whose resolved IPs fall inside loopback (`127.0.0.0/8`, `::1`), RFC1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), or CGNAT (`100.64.0.0/10`) unless an explicit operator override is configured.
 - Validate resolved IPs **at connection time** (not just DNS lookup time) to prevent DNS rebinding attacks.
 

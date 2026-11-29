@@ -18,6 +18,8 @@ External orchestrators and coding-agent runtimes need things the allowlist-only 
 4. **Operator exceptions are explicit, narrow, and operator-only.** `--allow-egress-cidr` (`FLEET_ALLOW_EGRESS_CIDRS`) lists IPs or CIDRs that are reachable even though they fall in a normally blocked range; `--allow-connect-port` (`FLEET_ALLOW_CONNECT_PORTS`) lists extra `CONNECT` ports besides 443. The check runs on the resolved address at connect time, so a hostname that rebinds to an unlisted internal address is still blocked. A sandbox owner can never set either list. We chose CIDRs over hostnames deliberately: a hostname exception would trust DNS for a security decision.
 5. **Tunnels live as long as they carry traffic.** The fixed 300 s cap on raw `CONNECT` tunnels is replaced by an idle timeout (default 15 minutes, `ProxyConfig::tunnel_idle_timeout`) reset by traffic in either direction. Plaintext `Upgrade: websocket` requests are relayed with the same idle timeout when no secrets are bound.
 
+6. **Restart does not re-check the operator gate.** The egress policy stored with a sandbox is re-attached by `start`, so a sandbox created while `--allow-unrestricted-egress` was on stays restartable after the operator turns the flag off. The flag governs what clients may *request*; revoking existing grants means destroying those sandboxes.
+
 ## Alternatives Considered
 
 - **A guest network interface (TAP, passt, or libkrun TSI) for full connectivity:** it would also carry UDP and raw TCP, but it needs root or per-platform plumbing, bypasses the proxy and SSRF guard, and cannot be enforced identically on macOS and Linux. Rejected for now; `Unrestricted` through the proxy covers HTTP, HTTPS, WebSocket, and arbitrary-port TCP via `CONNECT`.

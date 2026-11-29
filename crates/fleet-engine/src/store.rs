@@ -38,6 +38,14 @@ pub trait SandboxStore: Send + Sync {
 
     async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError>;
 
+    /// Replaces the stored row only if its state is still `expected`; returns whether it did.
+    /// Used to finish `start` without overwriting a concurrent stop, destroy, or reaper transition.
+    async fn update_if_state(
+        &self,
+        entry: StoredSandbox,
+        expected: SandboxState,
+    ) -> Result<bool, CoreError>;
+
     /// Updates `last_active_at_ms` strictly if the sandbox is currently `Running`.
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError>;
 
@@ -127,6 +135,21 @@ impl SandboxStore for InMemorySandboxStore {
         Ok(())
     }
 
+    async fn update_if_state(
+        &self,
+        entry: StoredSandbox,
+        expected: SandboxState,
+    ) -> Result<bool, CoreError> {
+        let mut guard = self.entries.write().await;
+        match guard.get(&entry.record.id) {
+            Some(current) if current.record.state == expected => {
+                guard.insert(entry.record.id.clone(), entry);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError> {
         let mut guard = self.entries.write().await;
         let Some(entry) = guard.get_mut(id) else {
@@ -153,6 +176,9 @@ impl SandboxStore for InMemorySandboxStore {
             return Ok(None);
         }
         apply_lease_change(&mut entry.record, change, now_ms);
+        if let (Some(ttl), Some(config)) = (change.ttl_from_now_ms, entry.config.as_mut()) {
+            config.ttl_ms = ttl;
+        }
         Ok(Some(entry.clone()))
     }
 
