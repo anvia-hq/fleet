@@ -91,6 +91,10 @@ struct Args {
     #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
     default_image: String,
 
+    /// Pull a missing image when a sandbox is created instead of failing with `image_not_found`.
+    #[arg(long, env = "FLEET_AUTO_PULL_IMAGES")]
+    auto_pull_images: bool,
+
     #[command(flatten)]
     network: fleet_server::bootstrap::NetworkArgs,
 
@@ -134,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firecracker_rootfs: args.firecracker_rootfs,
         run_dir: args.run_dir,
         operator_net: args.network.operator_policy()?,
+        auto_pull_images: args.auto_pull_images,
     })
     .await?;
     let engine = runtime.engine;

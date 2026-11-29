@@ -85,6 +85,10 @@ struct Cli {
     )]
     allow_connect_ports: Vec<u16>,
 
+    /// Pull a missing image when a sandbox is created instead of failing.
+    #[arg(long, global = true, env = "FLEET_AUTO_PULL_IMAGES")]
+    auto_pull: bool,
+
     /// Path to the `fleet-shim` binary (used when `--driver shim` or `--driver libkrun`).
     #[arg(long, global = true, env = "FLEET_SHIM_BIN")]
     shim_bin: Option<PathBuf>,
@@ -169,7 +173,7 @@ enum Command {
 
     /// Create and start a persistent sandbox tracked in SQLite WAL state.
     Create {
-        #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
+        #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
         image: String,
 
         #[arg(long)]
@@ -348,7 +352,7 @@ enum Command {
 
     /// Create an ephemeral sandbox, run one command, and tear the sandbox down cleanly.
     Run {
-        #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
+        #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
         image: String,
 
         #[arg(long)]
@@ -620,6 +624,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         fc_opts,
         vault.clone(),
         operator_net,
+        cli.auto_pull,
     )?;
 
     match cli.command {
@@ -1370,6 +1375,7 @@ fn build_engine(
     fc: FirecrackerCliOpts,
     vault: SecretVault,
     operator_net: OperatorNetPolicy,
+    auto_pull: bool,
 ) -> Result<FleetEngine, CoreError> {
     let vm_driver = build_vm_driver(driver, shim_bin, agent_bin, run_dir, fc)?;
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
@@ -1379,7 +1385,8 @@ fn build_engine(
     );
     Ok(
         FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
-            .with_network(network),
+            .with_network(network)
+            .with_auto_pull_images(auto_pull),
     )
 }
 

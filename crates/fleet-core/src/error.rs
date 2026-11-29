@@ -20,6 +20,9 @@ pub enum CoreError {
     #[error("sandbox '{0}' already exists")]
     SandboxAlreadyExists(SandboxId),
 
+    #[error("image '{0}' is not in the local store; pull it first or enable auto-pull")]
+    ImageNotFound(String),
+
     #[error("snapshot '{0}' not found")]
     SnapshotNotFound(SnapshotId),
 

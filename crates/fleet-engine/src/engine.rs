@@ -62,6 +62,7 @@ pub struct FleetEngine {
     storage: Option<Arc<dyn StorageDriver>>,
     network: Option<Arc<dyn NetworkDriver>>,
     clock: Arc<dyn Clock>,
+    auto_pull_images: bool,
 }
 
 impl FleetEngine {
@@ -75,6 +76,7 @@ impl FleetEngine {
             storage: None,
             network: None,
             clock: Arc::new(SystemClock),
+            auto_pull_images: false,
         }
     }
 
@@ -91,6 +93,7 @@ impl FleetEngine {
             storage: None,
             network: None,
             clock,
+            auto_pull_images: false,
         }
     }
 
@@ -111,7 +114,16 @@ impl FleetEngine {
             storage: Some(storage),
             network: None,
             clock,
+            auto_pull_images: false,
         }
+    }
+
+    /// Pulls a missing image on `create` instead of failing with `CoreError::ImageNotFound`.
+    /// Off by default: pulling reaches the network and can be slow.
+    #[must_use]
+    pub const fn with_auto_pull_images(mut self, enabled: bool) -> Self {
+        self.auto_pull_images = enabled;
+        self
     }
 
     /// Attaches a host-mediated egress & secret proxy driver (`fleet-net`) to this engine.
@@ -186,10 +198,25 @@ impl FleetEngine {
         self.store.insert(entry.clone()).await?;
 
         if let Some(storage) = &self.storage {
-            match storage.prepare_rootfs(&config).await {
+            let prepared = match storage.prepare_rootfs(&config).await {
+                Err(CoreError::ImageNotFound(reference)) if self.auto_pull_images => {
+                    info!(%reference, "image not in local store; pulling before create");
+                    match storage.pull_image(&reference).await {
+                        Ok(_) => storage.prepare_rootfs(&config).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                other => other,
+            };
+            match prepared {
                 Ok(rootfs) => entry.record.rootfs_path = Some(rootfs),
                 Err(err) => {
                     self.mark_create_failed(&mut entry).await;
+                    if matches!(err, CoreError::ImageNotFound(_)) {
+                        // A missing image is a caller error that is fixed by pulling; do not leave a
+                        // Failed record behind that blocks retrying with the same ID.
+                        let _ = self.store.remove(&entry.record.id).await;
+                    }
                     return Err(err);
                 }
             }
@@ -1567,6 +1594,7 @@ mod tests {
         std::fs::write(base_ws.join("seed.txt"), b"seed\n")?;
 
         let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
         let driver = Arc::new(MockVmDriver::new());
         let engine =
@@ -1684,6 +1712,7 @@ mod tests {
         std::fs::write(base_ws.join("main.rs"), b"fn main() {}\n")?;
 
         let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
         let engine = FleetEngine::with_storage(
             Arc::new(MockVmDriver::new()),
@@ -2090,6 +2119,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_fails_closed_for_unpulled_images_and_does_not_block_a_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-img-miss-{}", uuid::Uuid::new_v4())));
+        let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        let engine = FleetEngine::with_storage(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?),
+            storage.clone(),
+            Arc::new(SystemClock),
+        );
+
+        let err = engine
+            .create(test_config("sbx_no_image", "alice")?)
+            .await
+            .err()
+            .ok_or("create must fail for an unpulled image")?;
+        assert!(
+            matches!(&err, CoreError::ImageNotFound(reference) if reference.contains("fleet/dev")),
+            "{err:?}"
+        );
+        // No Failed record and no empty rootfs directory are left behind.
+        assert!(engine.list(None).await?.is_empty());
+        assert!(!tmp.0.join("store/sandboxes/sbx_no_image/rootfs").exists());
+
+        // Once the image exists, the same sandbox ID can be created.
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
+        let record = engine.create(test_config("sbx_no_image", "alice")?).await?;
+        assert_eq!(record.state, SandboxState::Running);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_pull_is_attempted_only_when_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-img-pull-{}", uuid::Uuid::new_v4())));
+        let build = |auto_pull: bool| -> Result<FleetEngine, Box<dyn std::error::Error>> {
+            Ok(FleetEngine::with_storage(
+                Arc::new(MockVmDriver::new()),
+                Arc::new(InMemorySandboxStore::new()),
+                Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?),
+                Arc::new(SystemClock),
+            )
+            .with_auto_pull_images(auto_pull))
+        };
+        // An unparseable registry host fails the pull immediately and offline: the error must come
+        // from the pull attempt (not ImageNotFound) only when auto-pull is on.
+        let mut cfg = test_config("sbx_pull", "alice")?;
+        cfg.source = SandboxSource::Image {
+            reference: "registry.invalid:1/never/exists:latest".into(),
+        };
+        let off = build(false)?.create(cfg.clone()).await;
+        assert!(matches!(off, Err(CoreError::ImageNotFound(_))), "{off:?}");
+        let on = build(true)?.create(cfg).await;
+        assert!(
+            matches!(on, Err(ref e) if !matches!(e, CoreError::ImageNotFound(_))),
+            "{on:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn enforces_owner_scoping_across_users() -> Result<(), CoreError> {
         let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
         let alice = OwnerId::new("alice")?;
@@ -2323,6 +2414,7 @@ mod tests {
 
         let mem_driver = Arc::new(MockVmDriver::with_memory_snapshots());
         let storage = Arc::new(LocalStorageDriver::open(&store_dir)?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(&db_path)?);
         let engine = FleetEngine::with_storage(
             mem_driver.clone(),

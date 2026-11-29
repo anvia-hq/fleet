@@ -56,6 +56,7 @@ fn build_harness_with(
     let vault = SecretVault::new();
     let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+    storage.install_empty_image("alpine:3.20")?;
     let network = Arc::new(HostNetworkDriver::new(vault.clone(), tmp.0.join("certs")));
     let engine = Arc::new(
         FleetEngine::with_storage(
@@ -1399,5 +1400,40 @@ async fn disk_snapshots_can_be_deleted_while_forks_and_children_exist()
     let fork: Value = serde_json::from_str(&body)?;
     assert_eq!(fork["state"], "running");
     assert!(fork.get("parent_snapshot").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpulled_images_fail_closed_with_404_and_the_default_image_is_configurable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness_with(true, |cfg| {
+        cfg.default_image = "registry.invalid/team/dev:1".into()
+    })?;
+    let create = |body: Value| {
+        let app = h.app.clone();
+        async move {
+            send(
+                &app,
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TEST_TOKEN),
+                Some("alice"),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // Omitting `image` uses the operator's default, which was never pulled: 404, not an empty VM.
+    let (status, _, body) = create(json!({ "id": "img-default" })).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let err: Value = serde_json::from_str(&body)?;
+    assert_eq!(err["code"], "image_not_found");
+    assert!(body.contains("registry.invalid/team/dev:1"));
+
+    // An explicit image that exists locally overrides the default and works; the failed attempt
+    // left nothing behind, so the same ID is free.
+    let (status, _, body) = create(json!({ "id": "img-default", "image": "alpine:3.20" })).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     Ok(())
 }

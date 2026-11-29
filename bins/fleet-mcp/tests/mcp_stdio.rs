@@ -37,6 +37,7 @@ fn build_harness(allow_secret: bool) -> Result<Harness, Box<dyn std::error::Erro
     let vault = SecretVault::new();
     let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+    storage.install_empty_image("alpine:3.20")?;
     let network = Arc::new(HostNetworkDriver::new(vault.clone(), tmp.0.join("certs")));
     let engine = Arc::new(
         FleetEngine::with_storage(

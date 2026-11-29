@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::cow::{clone_file, clone_tree};
 use crate::oci::{ImageReference, OciClient};
 use crate::safe_path::ensure_ancestors_within_root;
-use crate::store::ContentStore;
+use crate::store::{CachedImageManifest, ContentStore};
 use crate::workspace::{diff_trees, export_changes};
 
 /// Local host `StorageDriver` implementing OCI pull/cache, APFS/Linux CoW workspace forks,
@@ -38,6 +38,35 @@ impl LocalStorageDriver {
     pub fn store(&self) -> &ContentStore {
         &self.store
     }
+
+    /// Registers `reference` as pulled with a single empty layer, so offline fixtures and tests can
+    /// create sandboxes without a registry. The assembled rootfs is an empty directory.
+    #[doc(hidden)]
+    pub fn install_empty_image(&self, reference: &str) -> Result<(), CoreError> {
+        let canonical = ImageReference::parse(reference)?.canonical_string();
+        let empty_layer = empty_tar_gz()?;
+        let digest = self.store.put_blob_verified(None, &empty_layer)?;
+        self.store.save_image_manifest(&CachedImageManifest {
+            reference: canonical,
+            digest: format!("sha256:{}", "0".repeat(64)),
+            layer_digests: vec![digest],
+            total_bytes: empty_layer.len() as u64,
+        })
+    }
+}
+
+fn empty_tar_gz() -> Result<Vec<u8>, CoreError> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    builder
+        .finish()
+        .map_err(|err| CoreError::Storage(format!("failed building empty layer: {err}")))?;
+    builder
+        .into_inner()
+        .and_then(GzEncoder::finish)
+        .map_err(|err| CoreError::Storage(format!("failed finishing empty layer: {err}")))
 }
 
 #[async_trait]
@@ -69,12 +98,8 @@ impl StorageDriver for LocalStorageDriver {
                         let assembled = store.ensure_rootfs_assembled(&manifest)?;
                         clone_tree(&assembled, &rootfs_dir)?;
                     } else {
-                        fs::create_dir_all(&rootfs_dir).map_err(|err| {
-                            CoreError::Storage(format!(
-                                "failed creating rootfs '{}': {err}",
-                                rootfs_dir.display()
-                            ))
-                        })?;
+                        // Never boot from a silently empty rootfs: an unpulled image is an error.
+                        return Err(CoreError::ImageNotFound(canonical));
                     }
                 }
                 SandboxSource::Snapshot { snapshot_id } => {

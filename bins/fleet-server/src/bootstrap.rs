@@ -86,6 +86,8 @@ pub struct RuntimeOptions {
     pub firecracker_rootfs: Option<PathBuf>,
     pub run_dir: Option<PathBuf>,
     pub operator_net: OperatorNetPolicy,
+    /// Pull a missing image when a sandbox is created instead of failing with `image_not_found`.
+    pub auto_pull_images: bool,
 }
 
 /// Fully wired engine plus the secret vault that backs its network driver.
@@ -108,7 +110,8 @@ pub async fn build_runtime(opts: RuntimeOptions) -> Result<Runtime, Box<dyn std:
     );
     let engine = Arc::new(
         FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
-            .with_network(network),
+            .with_network(network)
+            .with_auto_pull_images(opts.auto_pull_images),
     );
 
     match engine.reconcile(None).await {

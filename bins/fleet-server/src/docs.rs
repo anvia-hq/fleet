@@ -226,6 +226,7 @@ fn openapi_paths() -> Value {
                     "400": { "description": "Invalid config, env collision, or missing owner", "content": err },
                     "401": { "description": "Unauthorized", "content": err },
                     "403": { "description": "Secret not allowlisted, path escape, or RW mount disabled", "content": err },
+                    "404": { "description": "Image has not been pulled (code image_not_found); pull it first or run the server with --auto-pull-images", "content": err },
                     "409": { "description": "Sandbox ID already exists", "content": err },
                     "500": { "description": "Driver or storage failure", "content": err },
                     "502": { "description": "Host egress network proxy failure", "content": err }
@@ -838,7 +839,7 @@ fn openapi_core_schemas() -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": ["string", "null"], "example": "sbx-demo" },
-                "image": { "type": "string", "default": "ghcr.io/fleet/dev:latest", "example": "alpine:3.20" },
+                "image": { "type": "string", "example": "alpine:3.20", "description": "OCI image reference. Defaults to the server's --default-image / FLEET_DEFAULT_IMAGE (alpine:3.20 unless configured). It must already be pulled unless the server runs with --auto-pull-images." },
                 "workspace_id": { "type": ["string", "null"], "example": "default" },
                 "owner_id": { "type": ["string", "null"], "example": "alice" },
                 "workspace_path": { "type": ["string", "null"], "description": "Host directory strictly contained inside `--workspace-root`." },

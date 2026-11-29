@@ -54,6 +54,8 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     let export_dir = tmp_root.join("exported");
     std::fs::create_dir_all(&base_ws)?;
     std::fs::write(base_ws.join("hello.txt"), b"initial\n")?;
+    fleet_storage::LocalStorageDriver::open(data_dir.join("store"))?
+        .install_empty_image("alpine:3.20")?;
 
     let mut guard = TestSandboxGuard {
         fleet_bin: fleet_bin.clone(),
@@ -322,6 +324,8 @@ fn run_with_allowlist_and_secret_injects_only_placeholder_and_cleans_up_ca()
         }
     }
     let _guard = DirGuard(tmp_root.clone());
+    fleet_storage::LocalStorageDriver::open(data_dir.join("store"))?
+        .install_empty_image("alpine:3.20")?;
 
     let raw_secret = "sk-host-only-super-secret-value-42";
     // Exercise the default `--driver shim` path end-to-end: proves `fleet-shim` receives
