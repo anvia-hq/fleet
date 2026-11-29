@@ -256,8 +256,14 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
         b"fork-only\n"
     );
 
-    // Deleting snap-e2e-1 while sbx-cli-fork still exists must fail cleanly.
-    assert!(invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"]).is_err());
+    // Disk snapshots are independent copies, so deleting snap-e2e-1 succeeds while the fork lives.
+    let snap_del = invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"])?;
+    assert_eq!(snap_del["deleted"], true);
+    let fork_after = invoke(&["exec", "sbx-cli-fork", "--owner", "alice", "--", "true"]);
+    assert!(
+        fork_after.is_ok(),
+        "fork must keep working after its snapshot is deleted"
+    );
 
     // 5. Diff and export changes from original sandbox.
     let diff = invoke(&["diff", "sbx-cli-e2e", "--owner", "alice"])?;
@@ -288,8 +294,6 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     }
     guard.sandboxes.clear();
 
-    let snap_del = invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"])?;
-    assert_eq!(snap_del["deleted"], true);
     Ok(())
 }
 

@@ -225,27 +225,6 @@ async fn create_sandbox(
         None => None,
     };
 
-    if matches!(body.egress, EgressPolicy::Unrestricted) && !state.allow_unrestricted_egress {
-        return Err(ApiError::forbidden(
-            "unrestricted egress is disabled on this server (operator flag --allow-unrestricted-egress)",
-        ));
-    }
-    if !matches!(body.egress, EgressPolicy::Disabled) || !body.secrets.is_empty() {
-        validate_env_against_network(&body.env, &body.secrets)?;
-    }
-    if !body.secrets.is_empty() && !matches!(body.egress, EgressPolicy::Allowlist { .. }) {
-        return Err(ApiError::bad_request(
-            "secret bindings require EgressPolicy::Allowlist",
-        ));
-    }
-    // Validate duplicate secret env_vars BEFORE touching SecretVault.
-    let mut seen_secret_vars = BTreeSet::new();
-    for spec in &body.secrets {
-        if !seen_secret_vars.insert(spec.env_var.as_str()) {
-            return Err(ApiError::bad_request("duplicate secret binding env_var"));
-        }
-    }
-
     let mut config = SandboxConfig::new(
         sandbox_id.clone(),
         workspace_id,
@@ -259,8 +238,6 @@ async fn create_sandbox(
     if let Some(limits) = body.limits {
         config.limits = limits;
     }
-    config.egress = body.egress;
-    config.env = body.env;
     if let Some(ttl_ms) = body.ttl_ms {
         config.ttl_ms = ttl_ms;
     }
@@ -268,32 +245,16 @@ async fn create_sandbox(
         config.idle_timeout_ms = idle_timeout_ms;
     }
 
-    // Track ONLY placeholders minted by THIS request so error rollback never touches
-    // an existing live sandbox's secrets (e.g., on SandboxAlreadyExists conflict).
-    let mut minted_placeholders: Vec<String> = Vec::with_capacity(body.secrets.len());
-    for spec in body.secrets {
-        let secret_val = match state.resolve_host_secret(&spec.env_var) {
-            Ok(val) => val,
-            Err(err) => {
-                rollback_placeholders(&state, &minted_placeholders);
-                return Err(err);
-            }
-        };
-        let binding = match state.vault.register_for_sandbox(
-            &sandbox_id,
-            spec.env_var,
-            secret_val,
-            spec.allowed_hosts,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                rollback_placeholders(&state, &minted_placeholders);
-                return Err(err.into());
-            }
-        };
-        minted_placeholders.push(binding.placeholder.clone());
-        config.secrets.push(binding);
-    }
+    let minted_placeholders = apply_network_request(
+        &state,
+        &sandbox_id,
+        &mut config,
+        NetworkRequest {
+            egress: body.egress,
+            env: body.env,
+            secrets: body.secrets,
+        },
+    )?;
 
     match state.engine.create(config).await {
         Ok(record) => Ok((StatusCode::CREATED, Json(record))),
@@ -302,6 +263,80 @@ async fn create_sandbox(
             Err(err.into())
         }
     }
+}
+
+/// Egress, env, and secret bindings a create or fork request asks for.
+struct NetworkRequest {
+    egress: EgressPolicy,
+    env: BTreeMap<String, String>,
+    secrets: Vec<CreateSecretSpec>,
+}
+
+/// Validates the network part of a create/fork request and applies it to `config`, minting vault
+/// placeholders for each secret. Returns the placeholders minted by THIS request so the caller can
+/// roll them back if the engine call fails; a failure inside this function rolls back its own.
+/// Rollback never touches another sandbox's secrets (for example on an ID collision).
+fn apply_network_request(
+    state: &ServerState,
+    sandbox_id: &SandboxId,
+    config: &mut SandboxConfig,
+    request: NetworkRequest,
+) -> Result<Vec<String>, ApiError> {
+    let NetworkRequest {
+        egress,
+        env,
+        secrets,
+    } = request;
+
+    if matches!(egress, EgressPolicy::Unrestricted) && !state.allow_unrestricted_egress {
+        return Err(ApiError::forbidden(
+            "unrestricted egress is disabled on this server (operator flag --allow-unrestricted-egress)",
+        ));
+    }
+    if !matches!(egress, EgressPolicy::Disabled) || !secrets.is_empty() {
+        validate_env_against_network(&env, &secrets)?;
+    }
+    if !secrets.is_empty() && !matches!(egress, EgressPolicy::Allowlist { .. }) {
+        return Err(ApiError::bad_request(
+            "secret bindings require EgressPolicy::Allowlist",
+        ));
+    }
+    // Validate duplicate secret env_vars BEFORE touching SecretVault.
+    let mut seen_secret_vars = BTreeSet::new();
+    for spec in &secrets {
+        if !seen_secret_vars.insert(spec.env_var.as_str()) {
+            return Err(ApiError::bad_request("duplicate secret binding env_var"));
+        }
+    }
+
+    config.egress = egress;
+    config.env = env;
+
+    let mut minted_placeholders: Vec<String> = Vec::with_capacity(secrets.len());
+    for spec in secrets {
+        let secret_val = match state.resolve_host_secret(&spec.env_var) {
+            Ok(val) => val,
+            Err(err) => {
+                rollback_placeholders(state, &minted_placeholders);
+                return Err(err);
+            }
+        };
+        let binding = match state.vault.register_for_sandbox(
+            sandbox_id,
+            spec.env_var,
+            secret_val,
+            spec.allowed_hosts,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                rollback_placeholders(state, &minted_placeholders);
+                return Err(err.into());
+            }
+        };
+        minted_placeholders.push(binding.placeholder.clone());
+        config.secrets.push(binding);
+    }
+    Ok(minted_placeholders)
 }
 
 fn rollback_placeholders(state: &ServerState, placeholders: &[String]) {
@@ -741,6 +776,12 @@ struct ForkSnapshotBody {
     idle_timeout_ms: Option<u64>,
     #[serde(default)]
     require_memory: bool,
+    #[serde(default)]
+    egress: EgressPolicy,
+    #[serde(default)]
+    secrets: Vec<CreateSecretSpec>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 async fn fork_snapshot(
@@ -771,7 +812,17 @@ async fn fork_snapshot(
     if let Some(idle_timeout_ms) = body.idle_timeout_ms {
         config.idle_timeout_ms = idle_timeout_ms;
     }
-    let record = state
+    let minted_placeholders = apply_network_request(
+        &state,
+        &config.id.clone(),
+        &mut config,
+        NetworkRequest {
+            egress: body.egress,
+            env: body.env,
+            secrets: body.secrets,
+        },
+    )?;
+    match state
         .engine
         .fork_with_options(
             &snapshot_id,
@@ -781,8 +832,14 @@ async fn fork_snapshot(
                 require_memory: body.require_memory,
             },
         )
-        .await?;
-    Ok((StatusCode::CREATED, Json(record)))
+        .await
+    {
+        Ok(record) => Ok((StatusCode::CREATED, Json(record))),
+        Err(err) => {
+            rollback_placeholders(&state, &minted_placeholders);
+            Err(err.into())
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

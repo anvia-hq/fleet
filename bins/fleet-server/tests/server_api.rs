@@ -681,17 +681,37 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     .await?;
     assert_eq!(fork_st, StatusCode::CREATED);
 
-    // Deleting snapshot while fork references it returns 409 Conflict.
-    let (del_in_use, _, _) = send(
+    // Disk snapshots are independent copies: deleting one succeeds even while a fork references it.
+    let (tmp_snap, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/sbx-life-1/snapshots",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "snap-srv-tmp" })),
+    )
+    .await?;
+    assert_eq!(tmp_snap, StatusCode::CREATED);
+    let (tmp_fork, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/snapshots/snap-srv-tmp/fork",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "sbx-life-tmp-fork" })),
+    )
+    .await?;
+    assert_eq!(tmp_fork, StatusCode::CREATED);
+    let (del_independent, _, _) = send(
         &h.app,
         Method::DELETE,
-        "/v1/snapshots/snap-srv-1",
+        "/v1/snapshots/snap-srv-tmp",
         Some(TEST_TOKEN),
         Some("alice"),
         None,
     )
     .await?;
-    assert_eq!(del_in_use, StatusCode::CONFLICT);
+    assert_eq!(del_independent, StatusCode::OK);
 
     // Live memory snapshot requested on non-memory-capable driver must return 501 Not Implemented.
     let (mem_snap_501, _, _) = send(
@@ -717,7 +737,7 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     .await?;
     assert_eq!(fork_req_mem_400, StatusCode::BAD_REQUEST);
 
-    for id in ["sbx-life-fork", "sbx-life-1"] {
+    for id in ["sbx-life-tmp-fork", "sbx-life-fork", "sbx-life-1"] {
         let (rm_st, _, _) = send(
             &h.app,
             Method::DELETE,
@@ -1256,5 +1276,128 @@ async fn sandboxes_created_with_secrets_cannot_be_restarted()
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("secret bindings"));
     assert!(!body.contains(RAW_SECRET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forks_accept_egress_env_and_secrets_with_the_same_rules_as_create()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some("alice"), body).await }
+    };
+
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes",
+        Some(json!({ "id": "fork-src" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes/fork-src/snapshots",
+        Some(json!({ "id": "fork-snap" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // A fork may boot with an allowlist, extra env, and a secret; the real value never appears.
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/snapshots/fork-snap/fork",
+        Some(json!({
+            "id": "fork-net",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "env": { "FEATURE": "on" },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(!body.contains(RAW_SECRET));
+
+    // The same guards as create: reserved env, secrets without an allowlist, unlisted secret
+    // names, and unrestricted egress without the operator flag.
+    for (bad, expected) in [
+        (
+            json!({ "egress": { "mode": "allowlist", "hosts": ["a.example.com"] }, "env": { "HTTP_PROXY": "x" } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({
+                "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+                "secrets": [{ "env_var": "FLEET_API_TOKEN", "allowed_hosts": ["api.openai.com"] }]
+            }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({ "egress": { "mode": "unrestricted" } }),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, _, body) =
+            call(Method::POST, "/v1/snapshots/fork-snap/fork", Some(bad)).await?;
+        assert_eq!(status, expected, "{body}");
+        assert!(!body.contains(RAW_SECRET));
+    }
+
+    // A fork whose ID collides must not wipe the live fork's secret.
+    let (status, _, _) = call(
+        Method::POST,
+        "/v1/snapshots/fork-snap/fork",
+        Some(json!({
+            "id": "fork-net",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disk_snapshots_can_be_deleted_while_forks_and_children_exist()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some("alice"), body).await }
+    };
+    call(
+        Method::POST,
+        "/v1/sandboxes",
+        Some(json!({ "id": "del-src" })),
+    )
+    .await?;
+    call(
+        Method::POST,
+        "/v1/sandboxes/del-src/snapshots",
+        Some(json!({ "id": "del-snap" })),
+    )
+    .await?;
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/snapshots/del-snap/fork",
+        Some(json!({ "id": "del-fork" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, _, body) = call(Method::DELETE, "/v1/snapshots/del-snap", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The fork keeps running and has simply lost its lineage link.
+    let (status, _, body) = call(Method::GET, "/v1/sandboxes/del-fork", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let fork: Value = serde_json::from_str(&body)?;
+    assert_eq!(fork["state"], "running");
+    assert!(fork.get("parent_snapshot").is_none());
     Ok(())
 }

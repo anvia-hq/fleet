@@ -83,6 +83,12 @@ impl StorageDriver for LocalStorageDriver {
                         return Err(CoreError::SnapshotNotFound(snapshot_id));
                     }
                     clone_tree(&snap_rootfs, &rootfs_dir)?;
+                    let snap_disk = store.snapshot_dir(&snapshot_id).join(SNAPSHOT_DISK_IMAGE);
+                    if snap_disk.is_file() {
+                        let target = store.sandbox_dir(&sandbox_id).join(SNAPSHOT_DISK_IMAGE);
+                        clone_file(&snap_disk, &target)?;
+                        set_private_file_mode(&target)?;
+                    }
                 }
             }
 
@@ -205,8 +211,18 @@ impl StorageDriver for LocalStorageDriver {
             let staging_ws = staging.join("workspace");
             let mut has_workspace = false;
 
+            let mut ext4_bytes = 0u64;
             if let Err(err) = (|| -> Result<(), CoreError> {
                 clone_tree(&src_rootfs, &staging_rootfs)?;
+                // Firecracker sandboxes boot a writable ext4 image that lives beside the rootfs
+                // tree; capture it too so a disk-only snapshot restores the guest's real disk.
+                let src_disk = persistent_disk_file(&store, &sandbox_id);
+                if src_disk.is_file() {
+                    let staged_disk = staging.join(SNAPSHOT_DISK_IMAGE);
+                    clone_file(&src_disk, &staged_disk)?;
+                    set_private_file_mode(&staged_disk)?;
+                    ext4_bytes = fs::metadata(&staged_disk).map_or(0, |meta| meta.len());
+                }
                 let src_ws = store.sandbox_workspace_dir(&sandbox_id);
                 if src_ws.is_dir() {
                     clone_tree(&src_ws, &staging_ws)?;
@@ -220,7 +236,10 @@ impl StorageDriver for LocalStorageDriver {
 
             // Fast metadata-manifest digest keeps CoW snapshot latency in the ~5-20ms envelope (ADR 0004).
             let rootfs_ref = match compute_fast_manifest_digest(&staging_rootfs) {
-                Ok((digest, size_bytes)) => DiskSnapshotRef { digest, size_bytes },
+                Ok((digest, size_bytes)) => DiskSnapshotRef {
+                    digest,
+                    size_bytes: size_bytes.saturating_add(ext4_bytes),
+                },
                 Err(err) => {
                     let _ = fs::remove_dir_all(&staging);
                     return Err(err);
@@ -707,12 +726,9 @@ impl StorageDriver for LocalStorageDriver {
     }
 
     fn persistent_disk_path(&self, sandbox_id: &SandboxId) -> String {
-        let dir = self.store.sandbox_dir(sandbox_id);
-        let restored = dir.join("restore_rootfs.ext4");
-        if restored.is_file() {
-            return restored.to_string_lossy().into_owned();
-        }
-        dir.join("rootfs.ext4").to_string_lossy().into_owned()
+        persistent_disk_file(&self.store, sandbox_id)
+            .to_string_lossy()
+            .into_owned()
     }
 
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError> {
@@ -833,6 +849,19 @@ fn set_private_dir_mode(path: &Path) -> Result<(), CoreError> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// File name of a Firecracker ext4 image inside a sandbox directory or snapshot directory.
+const SNAPSHOT_DISK_IMAGE: &str = "rootfs.ext4";
+
+/// The sandbox's writable ext4 image: a restored Tier 3 disk when present, else `rootfs.ext4`.
+fn persistent_disk_file(store: &ContentStore, sandbox_id: &SandboxId) -> PathBuf {
+    let dir = store.sandbox_dir(sandbox_id);
+    let restored = dir.join("restore_rootfs.ext4");
+    if restored.is_file() {
+        return restored;
+    }
+    dir.join(SNAPSHOT_DISK_IMAGE)
 }
 
 fn set_private_file_mode(path: &Path) -> Result<(), CoreError> {
@@ -1060,6 +1089,55 @@ mod tests {
         configure(&mut builder);
         let encoder = builder.into_inner().unwrap_or_else(|_| unreachable!());
         encoder.finish().unwrap_or_else(|_| unreachable!())
+    }
+
+    #[tokio::test]
+    async fn disk_snapshots_capture_the_ext4_image_and_forks_boot_an_independent_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-drv-ext4-{}", uuid::Uuid::new_v4())));
+        let driver = LocalStorageDriver::open(&tmp.0)?;
+        let store = driver.store();
+
+        // A Firecracker-style sandbox: a rootfs tree plus its persistent writable ext4 image.
+        let src = SandboxId::new("sbx_src")?;
+        fs::create_dir_all(store.sandbox_rootfs_dir(&src))?;
+        let disk = PathBuf::from(driver.persistent_disk_path(&src));
+        fs::write(&disk, b"ext4-at-snapshot-time")?;
+
+        let snap_id = SnapshotId::new("snap_disk")?;
+        let outcome = driver.snapshot_disk(&src, &snap_id).await?;
+        let snap_disk = store.snapshot_dir(&snap_id).join("rootfs.ext4");
+        assert_eq!(fs::read(&snap_disk)?, b"ext4-at-snapshot-time");
+        assert!(outcome.rootfs.size_bytes >= 21);
+
+        // The source keeps running and diverging; the snapshot is unaffected.
+        fs::write(&disk, b"diverged")?;
+        assert_eq!(fs::read(&snap_disk)?, b"ext4-at-snapshot-time");
+
+        // A fork gets its own copy as its persistent disk, which also survives later divergence.
+        let fork = SandboxId::new("sbx_fork")?;
+        let cfg = SandboxConfig::new(
+            fork.clone(),
+            WorkspaceId::new("ws_1")?,
+            OwnerId::new("alice")?,
+            SandboxSource::Snapshot {
+                snapshot_id: snap_id.clone(),
+            },
+        );
+        driver.prepare_rootfs(&cfg).await?;
+        let fork_disk = PathBuf::from(driver.persistent_disk_path(&fork));
+        assert_eq!(fs::read(&fork_disk)?, b"ext4-at-snapshot-time");
+        fs::write(&fork_disk, b"fork-wrote")?;
+        assert_eq!(fs::read(&snap_disk)?, b"ext4-at-snapshot-time");
+
+        // A sandbox without an ext4 image (libkrun) still snapshots fine and leaves none behind.
+        let plain = SandboxId::new("sbx_plain")?;
+        fs::create_dir_all(store.sandbox_rootfs_dir(&plain))?;
+        let plain_snap = SnapshotId::new("snap_plain")?;
+        driver.snapshot_disk(&plain, &plain_snap).await?;
+        assert!(!store.snapshot_dir(&plain_snap).join("rootfs.ext4").exists());
+        Ok(())
     }
 
     #[tokio::test]

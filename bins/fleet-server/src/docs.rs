@@ -1099,7 +1099,14 @@ fn openapi_snapshot_schemas() -> Value {
                 "limits": { "oneOf": [{ "$ref": "#/components/schemas/ResourceLimits" }, { "type": "null" }] },
                 "ttl_ms": { "type": ["integer", "null"], "minimum": 1 },
                 "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1 },
-                "require_memory": { "type": "boolean", "default": false, "description": "Fail closed (501) if Tier 3 live memory restore cannot be used." }
+                "require_memory": { "type": "boolean", "default": false, "description": "Fail closed (501) if Tier 3 live memory restore cannot be used." },
+                "egress": { "$ref": "#/components/schemas/EgressPolicy" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "secrets": {
+                    "type": "array",
+                    "description": "Host secrets to bind; same rules as sandbox creation (requires an allowlist egress policy).",
+                    "items": { "$ref": "#/components/schemas/CreateSecretSpec" }
+                }
             }
         },
         "DeleteSnapshotResponse": {

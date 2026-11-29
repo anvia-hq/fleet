@@ -271,7 +271,11 @@ fn catalog() -> Vec<ToolSpec> {
                     "require_memory": { "type": "boolean", "description": "Fail instead of falling back to a disk-only fork." },
                     "ttl_ms": { "type": "integer", "minimum": 1 },
                     "idle_timeout_ms": { "type": "integer", "minimum": 1 },
-                    "limits": limits
+                    "limits": limits,
+                    "egress_hosts": { "type": "array", "items": { "type": "string" }, "description": "Allowlisted egress hosts for the fork. Omit to disable networking." },
+                    "egress_unrestricted": { "type": "boolean", "description": "Allow any public host. Refused unless the operator enabled it; cannot be combined with secrets or egress_hosts." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "secrets": { "type": "array", "description": "Host secrets to bind (requires egress_hosts).", "items": { "type": "object", "properties": { "env_var": { "type": "string" }, "allowed_hosts": { "type": "array", "items": { "type": "string" } } }, "required": ["env_var", "allowed_hosts"], "additionalProperties": false } }
                 },
                 "required": ["snapshot_id"],
                 "additionalProperties": false
@@ -357,22 +361,8 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
             if let Some(mode) = args.get("workspace_mount") {
                 body.insert("workspace_mount".into(), mode.clone());
             }
-            let unrestricted = args
-                .get("egress_unrestricted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if unrestricted && args.contains_key("egress_hosts") {
-                return Err(ToolError::InvalidArguments(
-                    "egress_unrestricted cannot be combined with egress_hosts".into(),
-                ));
-            }
-            if unrestricted {
-                body.insert("egress".into(), json!({ "mode": "unrestricted" }));
-            } else if let Some(hosts) = args.get("egress_hosts") {
-                body.insert(
-                    "egress".into(),
-                    json!({ "mode": "allowlist", "hosts": hosts }),
-                );
+            if let Some(egress) = egress_policy(args)? {
+                body.insert("egress".into(), egress);
             }
             if let Some(Value::String(id)) = body.get("id") {
                 SandboxId::new(id.as_str()).map_err(invalid)?;
@@ -494,10 +484,14 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "ttl_ms",
                     "idle_timeout_ms",
                     "limits",
+                    "egress_hosts",
+                    "egress_unrestricted",
+                    "env",
+                    "secrets",
                 ],
             )?;
             let snap = snapshot_id(args)?;
-            let body = pick(
+            let mut body = pick(
                 args,
                 &[
                     "id",
@@ -505,8 +499,13 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "ttl_ms",
                     "idle_timeout_ms",
                     "limits",
+                    "env",
+                    "secrets",
                 ],
             );
+            if let Some(egress) = egress_policy(args)? {
+                body.insert("egress".into(), egress);
+            }
             if let Some(Value::String(id)) = body.get("id") {
                 SandboxId::new(id.as_str()).map_err(invalid)?;
             }
@@ -522,6 +521,22 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
         }
         other => Err(ToolError::UnknownTool(other.to_string())),
     }
+}
+
+/// Maps `egress_unrestricted` / `egress_hosts` to the API's `egress` policy object.
+fn egress_policy(args: &Map<String, Value>) -> Result<Option<Value>, ToolError> {
+    let unrestricted = opt_bool(args, "egress_unrestricted")?.unwrap_or(false);
+    if unrestricted && args.contains_key("egress_hosts") {
+        return Err(ToolError::InvalidArguments(
+            "egress_unrestricted cannot be combined with egress_hosts".into(),
+        ));
+    }
+    if unrestricted {
+        return Ok(Some(json!({ "mode": "unrestricted" })));
+    }
+    Ok(args
+        .get("egress_hosts")
+        .map(|hosts| json!({ "mode": "allowlist", "hosts": hosts })))
 }
 
 fn post(path: &str, body: Value) -> Result<RouterCall, ToolError> {
