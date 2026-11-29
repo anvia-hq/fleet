@@ -1,0 +1,46 @@
+{
+  description = "fleet — basic Rust HTTP service";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "aarch64-darwin"
+        "x86_64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+      eachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+    in
+    {
+      packages = eachSystem (pkgs: {
+        default = pkgs.rustPlatform.buildRustPackage {
+          pname = "fleet";
+          version = "0.1.0";
+          src = pkgs.lib.cleanSource ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+        };
+      });
+
+      devShells = eachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            cargo
+            rustc
+            rustfmt
+            clippy
+            rust-analyzer
+          ];
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          shellHook = ''
+            echo "fleet dev shell — $(cargo --version)"
+            echo "run: cargo run   test: cargo test   check: cargo clippy --all-targets -- -D warnings"
+          '';
+        };
+      });
+
+      formatter = eachSystem (pkgs: pkgs.nixfmt);
+    };
+}

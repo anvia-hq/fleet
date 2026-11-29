@@ -1,0 +1,5 @@
+/result
+/.direnv
+/target
+.changes-verification-receipt.json
+.zstack-state.json

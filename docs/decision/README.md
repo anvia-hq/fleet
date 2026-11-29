@@ -1,0 +1,22 @@
+# Architecture Decision Records
+
+This directory contains numbered Architecture Decision Records (ADRs) for `fleet`.
+
+Before making an architectural, storage, protocol, security, or tooling change, inspect existing ADRs here so new work aligns with active decisions—or explicitly supersedes them with bidirectional links.
+
+## Index
+
+| ID | Decision | Status | Date |
+| --- | --- | --- | --- |
+| [0001](./0001-layered-cargo-workspace-architecture.md) | Layered Cargo workspace architecture (CLI-first, API-later) | Accepted | 2026-11-29 |
+| [0002](./0002-per-vm-shim-and-libkrun-default-vmm.md) | Per-VM shim process and `libkrun` as default cross-platform VMM | Accepted | 2026-11-29 |
+| [0003](./0003-vsock-versioned-guest-control-plane.md) | Versioned `virtio-vsock` control plane with static `fleet-agent` PID 1 | Accepted | 2026-11-29 |
+| [0004](./0004-cow-disk-snapshots-and-tiered-restore.md) | Copy-on-write disk snapshots, workspace forks, and tiered fast restore | Accepted | 2026-11-29 |
+| [0005](./0005-sqlite-wal-state-and-reconciler.md) | SQLite WAL metadata store and crash-recovery reconciler | Accepted | 2026-11-29 |
+| [0006](./0006-host-mediated-egress-and-secret-injection.md) | Host-mediated egress proxy and placeholder-based secret injection | Accepted | 2026-11-29 |
+
+## Lifecycle Rules
+
+- Sequence numbers are 4-digit zero-padded (`NNNN-kebab-case-slug.md`) and never reused.
+- Valid statuses: `Proposed`, `Accepted`, `Superseded`, `Deprecated`, `Canceled`.
+- Historical ADRs are never deleted; when replaced, update both the new ADR (`Supersedes`) and the prior ADR (`Status` + `Superseded by`).
