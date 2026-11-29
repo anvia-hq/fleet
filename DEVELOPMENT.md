@@ -169,7 +169,7 @@ FC="--driver firecracker --firecracker-bin /usr/local/bin/firecracker \
 ## Release Packaging
 
 ```sh
-# dist/fleet-<version>-<os>-<arch>.tar.gz (+ .sha256), includes the static Linux fleet-agent
+# dist/fleet-<version>-<os>-<arch>.tar.gz (+ .sha256); bin/ holds fleet, fleet-shim, fleet-server, fleet-mcp, and the static Linux fleet-agent
 ./scripts/package-release.sh release
 
 # Reproducible builds with Nix

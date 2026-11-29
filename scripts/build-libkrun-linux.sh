@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds `fleet`, `fleet-server`, `fleet-shim` (with `libkrun`), and the static Linux musl
+# Builds `fleet`, `fleet-server`, `fleet-mcp`, `fleet-shim` (with `libkrun`), and the static Linux musl
 # `fleet-agent` on Linux hosts with `libkrun` + `libkrunfw` installed.
 #
 # Usage: ./scripts/build-libkrun-linux.sh [debug|release]
@@ -71,11 +71,11 @@ export FLEET_LIBKRUN_LIB_DIR="${LIBKRUN_FOUND}"
 cd "${REPO_ROOT}"
 
 if [[ "${PROFILE}" == "release" ]]; then
-  cargo build --release -p fleet-cli -p fleet-server
+  cargo build --release -p fleet-cli -p fleet-server -p fleet-mcp
   cargo build --release -p fleet-shim --features libkrun
   BIN_DIR="${TARGET_DIR}/release"
 else
-  cargo build -p fleet-cli -p fleet-server
+  cargo build -p fleet-cli -p fleet-server -p fleet-mcp
   cargo build -p fleet-shim --features libkrun
   BIN_DIR="${TARGET_DIR}/debug"
 fi
@@ -95,4 +95,5 @@ ls -lh -- \
   "${BIN_DIR}/fleet" \
   "${BIN_DIR}/fleet-shim" \
   "${BIN_DIR}/fleet-server" \
+  "${BIN_DIR}/fleet-mcp" \
   "${BIN_DIR}/fleet-agent-linux-${GUEST_ARCH}"
