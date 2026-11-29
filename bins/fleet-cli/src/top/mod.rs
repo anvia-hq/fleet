@@ -10,6 +10,7 @@ mod ui;
 use std::io::IsTerminal;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fleet_core::events::truncate_message as plain;
 use fleet_engine::FleetEngine;
 use fleet_proto::OwnerId;
 use ratatui::crossterm::event::{self, Event};
@@ -67,7 +68,8 @@ async fn event_loop(
         }
     });
 
-    let mut ticker = tokio::time::interval(interval);
+    // The first refresh runs below, so the first tick is one full interval away.
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     refresh(&mut app, engine, owner.as_ref(), &mut sampler).await;
     loop {
@@ -124,9 +126,9 @@ async fn collect(
             id: e.id,
             at_ms: e.at_ms,
             kind: e.kind,
-            subject: e.subject,
+            subject: plain(&e.subject),
             owner: e.owner_id.to_string(),
-            message: e.message,
+            message: plain(&e.message),
         })
         .collect();
     events.reverse();
@@ -158,7 +160,7 @@ async fn collect(
             id: rec.id.to_string(),
             owner: rec.owner_id.to_string(),
             state: rec.state,
-            driver: rec.driver,
+            driver: plain(&rec.driver),
             shim_pid: rec.shim_pid,
             created_at_ms: rec.created_at_ms,
             last_active_at_ms: rec.last_active_at_ms,
@@ -166,7 +168,7 @@ async fn collect(
             idle_timeout_ms: rec.idle_timeout_ms,
             limits: item.limits,
             parent_snapshot: rec.parent_snapshot.map(|s| s.to_string()),
-            workspace_path: rec.workspace_path,
+            workspace_path: rec.workspace_path.as_deref().map(plain),
             usage,
         });
     }

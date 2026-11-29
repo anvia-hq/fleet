@@ -7,14 +7,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-/// One row of `ps -A -o pid=,ppid=,rss=,time=`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One row of `ps -A -o pid=,ppid=,rss=,time=,comm=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcRow {
     pub pid: u32,
     pub ppid: u32,
     pub rss_kib: u64,
     pub cpu_ms: u64,
+    /// Executable name or path as `ps` reports it.
+    pub comm: String,
 }
+
+/// Executable name of the per-VM supervisor (ADR 0002).
+const SHIM_COMM: &str = "fleet-shim";
 
 /// Cumulative usage of a process and all of its descendants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,7 +64,14 @@ pub fn parse_cpu_time(raw: &str) -> Option<u64> {
         let scale = 10u64.pow(3 - u32::try_from(digits.len()).ok()?);
         millis = digits.parse::<u64>().ok()? * scale;
     }
-    Some((((days * 24 + hours) * 60 + minutes) * 60 + whole) * 1000 + millis)
+    let total_secs = days
+        .checked_mul(24)?
+        .checked_add(hours)?
+        .checked_mul(60)?
+        .checked_add(minutes)?
+        .checked_mul(60)?
+        .checked_add(whole)?;
+    total_secs.checked_mul(1000)?.checked_add(millis)
 }
 
 /// Parses the full `ps` listing, skipping lines it cannot understand.
@@ -74,15 +86,21 @@ pub fn parse_ps(output: &str) -> Vec<ProcRow> {
                 ppid: fields.next()?.parse().ok()?,
                 rss_kib: fields.next()?.parse().ok()?,
                 cpu_ms: parse_cpu_time(fields.next()?)?,
+                // The command may contain spaces (macOS prints full paths).
+                comm: fields.collect::<Vec<_>>().join(" "),
             })
         })
         .collect()
 }
 
-/// Sums `root` and every descendant. `None` when `root` is not running.
+/// Sums `root` and every descendant. `None` when `root` is not running or is no longer a
+/// `fleet-shim`: `top` does not reconcile, so a crashed shim's recorded PID can be recycled by an
+/// unrelated process whose memory and CPU must not be attributed to the sandbox.
 #[must_use]
 pub fn tree_usage(rows: &[ProcRow], root: u32) -> Option<TreeUsage> {
-    if !rows.iter().any(|r| r.pid == root) {
+    let root_row = rows.iter().find(|r| r.pid == root)?;
+    let name = root_row.comm.rsplit('/').next().unwrap_or(&root_row.comm);
+    if !name.starts_with(SHIM_COMM) {
         return None;
     }
     let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
@@ -158,7 +176,7 @@ fn cpu_percent(prev_ms: u64, now_ms: u64, at: Instant, prev_at: Instant) -> Opti
 /// Reads the host process table via `ps`.
 pub async fn read_process_table() -> Result<Vec<ProcRow>, String> {
     let output = tokio::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,rss=,time="])
+        .args(["-A", "-o", "pid=,ppid=,rss=,time=,comm="])
         .output()
         .await
         .map_err(|e| format!("ps: {e}"))?;
@@ -188,11 +206,13 @@ mod tests {
 
     #[test]
     fn parse_ps_skips_garbled_lines() {
-        let rows =
-            parse_ps("    1     0  14032  41:34.92\ngarbage line\n  293     1    752   0:00.02\n");
+        let rows = parse_ps(
+            "    1     0  14032  41:34.92 /sbin/launchd\ngarbage line\n  293     1    752   0:00.02 /Applications/My App/helper bin\n",
+        );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].pid, 293);
         assert_eq!(rows[1].rss_kib, 752);
+        assert_eq!(rows[1].comm, "/Applications/My App/helper bin");
     }
 
     fn row(pid: u32, ppid: u32, rss_kib: u64, cpu_ms: u64) -> ProcRow {
@@ -201,6 +221,11 @@ mod tests {
             ppid,
             rss_kib,
             cpu_ms,
+            comm: if pid == 10 {
+                "/usr/local/bin/fleet-shim".into()
+            } else {
+                "other".into()
+            },
         }
     }
 
@@ -223,6 +248,18 @@ mod tests {
             }
         );
         assert_eq!(tree_usage(&rows, 4242), None);
+    }
+
+    #[test]
+    fn tree_usage_refuses_a_recycled_pid_that_is_not_a_shim() {
+        // PID 11 is alive but is some unrelated process, not the sandbox's fleet-shim.
+        let rows = [row(1, 0, 1, 1), row(11, 1, 5_000, 900)];
+        assert_eq!(tree_usage(&rows, 11), None);
+    }
+
+    #[test]
+    fn cpu_time_parsing_rejects_overflowing_values() {
+        assert_eq!(parse_cpu_time("99999999999999999-00:00:01"), None);
     }
 
     #[test]
