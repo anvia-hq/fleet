@@ -32,6 +32,10 @@ impl Drop for TempDir {
 }
 
 fn build_harness() -> Result<TestHarness, Box<dyn std::error::Error>> {
+    build_harness_with_docs(true)
+}
+
+fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std::error::Error>> {
     let tmp = TempDir(
         std::env::temp_dir().join(format!("fleet-srv-test-{}", uuid::Uuid::new_v4().simple())),
     );
@@ -64,6 +68,7 @@ fn build_harness() -> Result<TestHarness, Box<dyn std::error::Error>> {
             allowed_secret_envs: vec![],
             workspace_root: ws_root.clone(),
             allow_explicit_rw_mounts: false,
+            enable_docs,
         })?
         .with_host_secret("OPENAI_API_KEY", RAW_SECRET),
     );
@@ -942,5 +947,140 @@ async fn pty_websocket_enforces_auth_owner_validation_and_streams_full_duplex()
     assert!(resp_409.starts_with("HTTP/1.1 409"), "got: {resp_409}");
 
     server_task.abort();
+    Ok(())
+}
+
+fn collect_refs<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get("$ref") {
+                out.push(r.as_str());
+            }
+            for v in map.values() {
+                collect_refs(v, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn openapi_spec_and_scalar_docs_serve_valid_schema_and_respect_toggle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness_with_docs(true)?;
+
+    // 1. /openapi.json serves valid OpenAPI 3.1.0 with all routes and zero dangling $refs.
+    let (status, headers, raw_json) =
+        send(&h.app, Method::GET, "/openapi.json", None, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/json"))
+    );
+    let doc: Value = serde_json::from_str(&raw_json)?;
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(
+        doc["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+        "bearer"
+    );
+
+    let paths = doc["paths"].as_object().ok_or("missing openapi paths")?;
+    for expected in [
+        "/healthz",
+        "/v1/images/pull",
+        "/v1/sandboxes",
+        "/v1/sandboxes/{id}",
+        "/v1/sandboxes/{id}/stop",
+        "/v1/sandboxes/{id}/exec",
+        "/v1/sandboxes/{id}/exec/stream",
+        "/v1/sandboxes/{id}/pty",
+        "/v1/sandboxes/{id}/fs/read",
+        "/v1/sandboxes/{id}/fs/write",
+        "/v1/sandboxes/{id}/fs/list",
+        "/v1/sandboxes/{id}/diff",
+        "/v1/sandboxes/{id}/export",
+        "/v1/sandboxes/{id}/snapshots",
+        "/v1/snapshots",
+        "/v1/snapshots/{id}",
+        "/v1/snapshots/{id}/fork",
+        "/v1/reconcile",
+    ] {
+        assert!(paths.contains_key(expected), "missing path {expected}");
+    }
+
+    let mut refs = Vec::new();
+    collect_refs(&doc, &mut refs);
+    assert!(!refs.is_empty());
+    for r in refs {
+        let pointer = r
+            .strip_prefix('#')
+            .ok_or_else(|| format!("non-local $ref '{r}'"))?;
+        assert!(doc.pointer(pointer).is_some(), "dangling OpenAPI $ref: {r}");
+    }
+
+    // 2. /docs serves Scalar API Reference HTML with pinned SRI and strict security headers.
+    let (doc_status, doc_headers, html) =
+        send(&h.app, Method::GET, "/docs", None, None, None).await?;
+    assert_eq!(doc_status, StatusCode::OK);
+    assert!(
+        doc_headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html"))
+    );
+    assert!(html.contains("@scalar/api-reference@1.85.0/dist/browser/standalone.js"));
+    assert!(html.contains("type=\"application/json\""));
+    assert!(html.contains("data-url=\"/openapi.json\""));
+    assert!(html.contains("\"proxyUrl\":\"\""));
+    assert!(html.contains("integrity=\"sha384-"));
+    let csp = doc_headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Content-Security-Policy header")?;
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(csp.contains("base-uri 'none'"));
+    assert_eq!(
+        doc_headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        doc_headers
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        doc_headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 3. When disabled (e.g. non-loopback default), both endpoints return 404.
+    let disabled = build_harness_with_docs(false)?;
+    let (s1, _, _) = send(&disabled.app, Method::GET, "/docs", None, None, None).await?;
+    let (s2, _, _) = send(
+        &disabled.app,
+        Method::GET,
+        "/openapi.json",
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(s1, StatusCode::NOT_FOUND);
+    assert_eq!(s2, StatusCode::NOT_FOUND);
+
     Ok(())
 }

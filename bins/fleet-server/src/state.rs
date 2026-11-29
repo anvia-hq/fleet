@@ -19,6 +19,7 @@ pub struct ServerState {
     override_secrets: HashMap<String, SecretValue>,
     workspace_root: PathBuf,
     pub allow_explicit_rw_mounts: bool,
+    pub enable_docs: bool,
     _default_shutdown_tx: Option<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -30,6 +31,7 @@ pub struct ServerConfig {
     pub allowed_secret_envs: Vec<String>,
     pub workspace_root: PathBuf,
     pub allow_explicit_rw_mounts: bool,
+    pub enable_docs: bool,
 }
 
 impl ServerState {
@@ -57,6 +59,7 @@ impl ServerState {
             override_secrets: HashMap::new(),
             workspace_root: canonical_root,
             allow_explicit_rw_mounts: cfg.allow_explicit_rw_mounts,
+            enable_docs: cfg.enable_docs,
             _default_shutdown_tx: Some(default_shutdown_tx),
             shutdown_rx,
         })

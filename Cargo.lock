@@ -397,6 +397,163 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-agent"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fleet-proto",
+ "libc",
+ "tokio",
+ "tokio-vsock",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "fleet-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fleet-core",
+ "fleet-engine",
+ "fleet-net",
+ "fleet-proto",
+ "fleet-storage",
+ "fleet-vmm",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "fleet-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "fleet-proto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "fleet-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "fleet-core",
+ "fleet-net",
+ "fleet-proto",
+ "fleet-storage",
+ "fleet-vmm",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "fleet-net"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "fleet-core",
+ "fleet-proto",
+ "rcgen",
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "webpki-roots",
+]
+
+[[package]]
+name = "fleet-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "fleet-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "fleet-core",
+ "fleet-engine",
+ "fleet-net",
+ "fleet-proto",
+ "fleet-storage",
+ "fleet-vmm",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "fleet-shim"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fleet-core",
+ "fleet-engine",
+ "fleet-proto",
+ "fleet-vmm",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "fleet-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "fleet-core",
+ "fleet-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "fleet-vmm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "fleet-core",
+ "fleet-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1440,163 +1597,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "fleet-agent"
-version = "0.1.0"
-dependencies = [
- "clap",
- "libc",
- "fleet-proto",
- "tokio",
- "tokio-vsock",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "fleet-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "libc",
- "serde",
- "serde_json",
- "fleet-core",
- "fleet-engine",
- "fleet-net",
- "fleet-proto",
- "fleet-storage",
- "fleet-vmm",
- "tokio",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "fleet-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "fleet-proto",
- "thiserror",
-]
-
-[[package]]
-name = "fleet-engine"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "rusqlite",
- "serde",
- "serde_json",
- "fleet-core",
- "fleet-net",
- "fleet-proto",
- "fleet-storage",
- "fleet-vmm",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "fleet-net"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "rcgen",
- "rustls",
- "fleet-core",
- "fleet-proto",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
- "uuid",
- "webpki-roots",
-]
-
-[[package]]
-name = "fleet-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "fleet-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "serde",
- "serde_json",
- "sha2",
- "fleet-core",
- "fleet-engine",
- "fleet-net",
- "fleet-proto",
- "fleet-storage",
- "fleet-vmm",
- "tokio",
- "tokio-stream",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "fleet-shim"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde_json",
- "fleet-core",
- "fleet-engine",
- "fleet-proto",
- "fleet-vmm",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "fleet-storage"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "flate2",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "fleet-core",
- "fleet-proto",
- "tar",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "fleet-vmm"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "fleet-core",
- "fleet-proto",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

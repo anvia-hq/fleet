@@ -70,10 +70,15 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             require_bearer_auth,
         ));
 
-    Router::new()
+    let mut root = Router::new()
         .route("/healthz", get(healthz))
-        .nest("/v1", v1)
-        .layer(middleware::from_fn(apply_security_headers))
+        .nest("/v1", v1);
+    if state.enable_docs {
+        root = root
+            .route("/openapi.json", get(crate::docs::openapi_json))
+            .route("/docs", get(crate::docs::scalar_docs));
+    }
+    root.layer(middleware::from_fn(apply_security_headers))
         .layer(DefaultBodyLimit::max(MAX_HTTP_JSON_BODY_BYTES))
         .with_state(state)
 }

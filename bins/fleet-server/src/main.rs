@@ -85,6 +85,21 @@ struct Args {
     #[arg(long)]
     allow_explicit_rw_mounts: bool,
 
+    /// Explicitly enable or disable interactive Scalar API docs at `/docs` and `/openapi.json`
+    /// (defaults to enabled on loopback binds and disabled on non-loopback binds).
+    #[arg(
+        long,
+        env = "FLEET_ENABLE_DOCS",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        conflicts_with = "no_docs"
+    )]
+    enable_docs: Option<bool>,
+
+    /// Disable `/docs` and `/openapi.json` even on loopback binds.
+    #[arg(long, conflicts_with = "enable_docs")]
+    no_docs: bool,
+
     /// Interval in seconds for background TTL/idle reaping and crash reconciliation (0 disables).
     #[arg(long, default_value_t = 30)]
     reap_interval_secs: u64,
@@ -174,6 +189,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    let enable_docs = resolve_enable_docs(args.bind, args.enable_docs, args.no_docs);
+
     let state = Arc::new(
         ServerState::new(ServerConfig {
             engine: Arc::clone(&engine),
@@ -182,6 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allowed_secret_envs: args.allow_secret_envs,
             workspace_root,
             allow_explicit_rw_mounts: args.allow_explicit_rw_mounts,
+            enable_docs,
         })?
         .with_shutdown(shutdown_rx.clone()),
     );
@@ -222,11 +240,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(state);
     let listener = TcpListener::bind(args.bind).await?;
+    let local_addr = listener.local_addr()?;
     info!(
-        bind = %listener.local_addr()?,
+        bind = %local_addr,
         driver = engine.driver_name(),
+        docs = enable_docs,
         "fleet-server listening"
     );
+    if enable_docs {
+        info!(
+            docs_url = format!("http://{local_addr}/docs"),
+            openapi_url = format!("http://{local_addr}/openapi.json"),
+            "Scalar API reference enabled"
+        );
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_tx))
@@ -308,6 +335,14 @@ fn user_slug() -> String {
     }
 }
 
+fn resolve_enable_docs(bind: SocketAddr, enable_docs: Option<bool>, no_docs: bool) -> bool {
+    if no_docs {
+        false
+    } else {
+        enable_docs.unwrap_or_else(|| bind.ip().is_loopback())
+    }
+}
+
 fn resolve_shim_binary(explicit: Option<PathBuf>) -> Result<PathBuf, CoreError> {
     if let Some(path) = explicit {
         return Ok(path);
@@ -319,4 +354,55 @@ fn resolve_shim_binary(explicit: Option<PathBuf>) -> Result<PathBuf, CoreError> 
         .map(|dir| dir.join("fleet-shim"))
         .unwrap_or_else(|| PathBuf::from("fleet-shim"));
     Ok(sibling)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_enable_docs_respects_loopback_default_and_explicit_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let loopback: SocketAddr = "127.0.0.1:7777".parse()?;
+        let remote: SocketAddr = "0.0.0.0:7777".parse()?;
+
+        assert!(resolve_enable_docs(loopback, None, false));
+        assert!(!resolve_enable_docs(loopback, Some(false), false));
+        assert!(!resolve_enable_docs(loopback, None, true));
+        assert!(resolve_enable_docs(loopback, Some(true), false));
+
+        assert!(!resolve_enable_docs(remote, None, false));
+        assert!(resolve_enable_docs(remote, Some(true), false));
+        assert!(!resolve_enable_docs(remote, Some(false), false));
+        assert!(!resolve_enable_docs(remote, None, true));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_enable_docs_bare_flag_explicit_false_and_no_docs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bare = Args::try_parse_from(["fleet-server", "--enable-docs"])?;
+        assert_eq!(bare.enable_docs, Some(true));
+        assert!(!bare.no_docs);
+
+        let explicit_false = Args::try_parse_from(["fleet-server", "--enable-docs=false"])?;
+        assert_eq!(explicit_false.enable_docs, Some(false));
+        assert!(!resolve_enable_docs(
+            explicit_false.bind,
+            explicit_false.enable_docs,
+            explicit_false.no_docs
+        ));
+
+        let no_docs = Args::try_parse_from(["fleet-server", "--no-docs"])?;
+        assert!(no_docs.no_docs);
+        assert!(!resolve_enable_docs(
+            no_docs.bind,
+            no_docs.enable_docs,
+            no_docs.no_docs
+        ));
+
+        let conflict = Args::try_parse_from(["fleet-server", "--enable-docs", "--no-docs"]);
+        assert!(conflict.is_err());
+        Ok(())
+    }
 }

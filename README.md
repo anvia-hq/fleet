@@ -56,6 +56,7 @@ cargo run -p fleet-cli -- stop demo-fork --json && cargo run -p fleet-cli -- rm 
 cargo run -p fleet-cli -- snapshot rm snap1 --json
 
 # Start the HTTP/SSE/WebSocket API server (local-first; non-loopback binds require --api-token)
+# Interactive Scalar API docs available at http://127.0.0.1:7777/docs (OpenAPI 3.1 at /openapi.json)
 # Supports WebSocket interactive PTY on GET /v1/sandboxes/{id}/pty
 FLEET_API_TOKEN="dev-token" cargo run -p fleet-server -- \
   --bind 127.0.0.1:7777 \
