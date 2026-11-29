@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use fleet_core::{CoreError, EgressPolicy, NetworkAttachment, NetworkDriver, SecretBinding};
+use fleet_core::{
+    CoreError, EgressPolicy, NetworkAttachment, NetworkDriver, OperatorNetPolicy, SecretBinding,
+};
 use fleet_proto::SandboxId;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -20,6 +22,7 @@ struct AttachedSandboxNet {
 pub struct HostNetworkDriver {
     vault: SecretVault,
     certs_dir: PathBuf,
+    operator: OperatorNetPolicy,
     active: Mutex<HashMap<SandboxId, AttachedSandboxNet>>,
 }
 
@@ -29,8 +32,16 @@ impl HostNetworkDriver {
         Self {
             vault,
             certs_dir: certs_dir.into(),
+            operator: OperatorNetPolicy::default(),
             active: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Applies operator-level egress exceptions (internal CIDRs, extra `CONNECT` ports); ADR 0009.
+    #[must_use]
+    pub fn with_operator_policy(mut self, operator: OperatorNetPolicy) -> Self {
+        self.operator = operator;
+        self
     }
 
     #[must_use]
@@ -47,13 +58,13 @@ impl NetworkDriver for HostNetworkDriver {
         policy: &EgressPolicy,
         secrets: &[SecretBinding],
     ) -> Result<Option<NetworkAttachment>, CoreError> {
-        if matches!(policy, EgressPolicy::Disabled) {
-            if secrets.is_empty() {
-                return Ok(None);
-            }
+        if !secrets.is_empty() && !matches!(policy, EgressPolicy::Allowlist { .. }) {
             return Err(CoreError::InvalidConfig(
                 "secret bindings require EgressPolicy::Allowlist",
             ));
+        }
+        if matches!(policy, EgressPolicy::Disabled) {
+            return Ok(None);
         }
 
         // Detach any prior attachment for this sandbox BEFORE creating a new CA file,
@@ -69,12 +80,10 @@ impl NetworkDriver for HostNetworkDriver {
             }
         }
 
-        let proxy = EgressProxy::start(ProxyConfig::new(
-            policy.clone(),
-            secrets.to_vec(),
-            self.vault.clone(),
-        ))
-        .await?;
+        let mut proxy_config =
+            ProxyConfig::new(policy.clone(), secrets.to_vec(), self.vault.clone());
+        proxy_config.operator = self.operator.clone();
+        let proxy = EgressProxy::start(proxy_config).await?;
 
         let proxy_url = proxy.proxy_url();
         let ca_cert_path = if let Some(pem) = proxy.ca_cert_pem() {

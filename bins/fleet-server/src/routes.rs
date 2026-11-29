@@ -168,8 +168,7 @@ struct CreateSecretSpec {
 #[derive(Debug, Deserialize)]
 struct CreateSandboxBody {
     id: Option<SandboxId>,
-    #[serde(default = "default_image")]
-    image: String,
+    image: Option<String>,
     workspace_id: Option<WorkspaceId>,
     owner_id: Option<OwnerId>,
     workspace_path: Option<String>,
@@ -184,10 +183,6 @@ struct CreateSandboxBody {
     env: BTreeMap<String, String>,
     ttl_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
-}
-
-fn default_image() -> String {
-    "ghcr.io/fleet/dev:latest".into()
 }
 
 async fn create_sandbox(
@@ -224,10 +219,15 @@ async fn create_sandbox(
         None => None,
     };
 
+    if matches!(body.egress, EgressPolicy::Unrestricted) && !state.allow_unrestricted_egress {
+        return Err(ApiError::forbidden(
+            "unrestricted egress is disabled on this server (operator flag --allow-unrestricted-egress)",
+        ));
+    }
     if !matches!(body.egress, EgressPolicy::Disabled) || !body.secrets.is_empty() {
         validate_env_against_network(&body.env, &body.secrets)?;
     }
-    if !body.secrets.is_empty() && matches!(body.egress, EgressPolicy::Disabled) {
+    if !body.secrets.is_empty() && !matches!(body.egress, EgressPolicy::Allowlist { .. }) {
         return Err(ApiError::bad_request(
             "secret bindings require EgressPolicy::Allowlist",
         ));
@@ -245,7 +245,7 @@ async fn create_sandbox(
         workspace_id,
         owner,
         SandboxSource::Image {
-            reference: body.image,
+            reference: body.image.unwrap_or_else(|| state.default_image.clone()),
         },
     );
     config.workspace_path = workspace_path;

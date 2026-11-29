@@ -125,7 +125,7 @@ impl SandboxConfig {
         }
         self.limits.validate()?;
         self.egress.validate()?;
-        if !self.secrets.is_empty() && matches!(self.egress, EgressPolicy::Disabled) {
+        if !self.secrets.is_empty() && !matches!(self.egress, EgressPolicy::Allowlist { .. }) {
             return Err(CoreError::InvalidConfig(
                 "secret bindings require EgressPolicy::Allowlist",
             ));

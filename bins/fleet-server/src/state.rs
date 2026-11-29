@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use fleet_engine::FleetEngine;
 use fleet_net::{SecretValue, SecretVault};
+use fleet_proto::OwnerId;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
@@ -19,6 +20,9 @@ pub struct ServerState {
     override_secrets: HashMap<String, SecretValue>,
     workspace_root: PathBuf,
     pub allow_explicit_rw_mounts: bool,
+    pub allow_unrestricted_egress: bool,
+    pub default_image: String,
+    pub default_owner: Option<OwnerId>,
     pub enable_docs: bool,
     _default_shutdown_tx: Option<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -31,6 +35,12 @@ pub struct ServerConfig {
     pub allowed_secret_envs: Vec<String>,
     pub workspace_root: PathBuf,
     pub allow_explicit_rw_mounts: bool,
+    /// Permit `egress.mode = "unrestricted"` on create/fork (operator opt-in, ADR 0009).
+    pub allow_unrestricted_egress: bool,
+    /// Image used when a create request omits `image`.
+    pub default_image: String,
+    /// Owner assumed for authenticated requests that omit `X-Fleet-Owner` (ADR 0009).
+    pub default_owner: Option<OwnerId>,
     pub enable_docs: bool,
 }
 
@@ -59,6 +69,9 @@ impl ServerState {
             override_secrets: HashMap::new(),
             workspace_root: canonical_root,
             allow_explicit_rw_mounts: cfg.allow_explicit_rw_mounts,
+            allow_unrestricted_egress: cfg.allow_unrestricted_egress,
+            default_image: cfg.default_image,
+            default_owner: cfg.default_owner,
             enable_docs: cfg.enable_docs,
             _default_shutdown_tx: Some(default_shutdown_tx),
             shutdown_rx,

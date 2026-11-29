@@ -64,7 +64,7 @@ fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "sandbox_create",
             description: "Create and start an isolated microVM sandbox. Network egress is disabled unless \
-                `egress_hosts` is set. Secrets are referenced by host environment variable name only; \
+                `egress_hosts` is set (or `egress_unrestricted`, if the operator enabled it). Secrets are referenced by host environment variable name only; \
                 the guest receives opaque placeholders and real values are injected by the host proxy \
                 for the listed hosts.",
             schema: json!({
@@ -75,6 +75,7 @@ fn catalog() -> Vec<ToolSpec> {
                     "workspace_path": { "type": "string", "description": "Host directory (inside the server's workspace root) to fork copy-on-write into /workspace." },
                     "workspace_mount": { "type": "string", "enum": ["cow_fork", "read_only", "explicit_read_write"], "description": "Workspace mount mode; defaults to cow_fork. explicit_read_write is refused unless the operator enabled it." },
                     "egress_hosts": { "type": "array", "items": { "type": "string" }, "description": "Allowlisted egress hosts (hostname, IP, or *.domain). Omit to disable networking." },
+                    "egress_unrestricted": { "type": "boolean", "description": "Allow any public host through the host proxy, on any port. Refused unless the operator enabled it; cannot be combined with secrets or egress_hosts." },
                     "secrets": {
                         "type": "array",
                         "description": "Host secrets to bind. Requires egress_hosts and an operator-allowlisted env var.",
@@ -303,6 +304,7 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "workspace_path",
                     "workspace_mount",
                     "egress_hosts",
+                    "egress_unrestricted",
                     "secrets",
                     "env",
                     "ttl_ms",
@@ -326,7 +328,18 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
             if let Some(mode) = args.get("workspace_mount") {
                 body.insert("workspace_mount".into(), mode.clone());
             }
-            if let Some(hosts) = args.get("egress_hosts") {
+            let unrestricted = args
+                .get("egress_unrestricted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if unrestricted && args.contains_key("egress_hosts") {
+                return Err(ToolError::InvalidArguments(
+                    "egress_unrestricted cannot be combined with egress_hosts".into(),
+                ));
+            }
+            if unrestricted {
+                body.insert("egress".into(), json!({ "mode": "unrestricted" }));
+            } else if let Some(hosts) = args.get("egress_hosts") {
                 body.insert(
                     "egress".into(),
                     json!({ "mode": "allowlist", "hosts": hosts }),

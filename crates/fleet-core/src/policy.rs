@@ -56,6 +56,10 @@ pub enum EgressPolicy {
     Allowlist {
         hosts: Vec<String>,
     },
+    /// Any public host is reachable through the host proxy (SSRF blocking stays on). Opt-in only:
+    /// incompatible with secret bindings, because placeholder injection is limited to
+    /// allowlisted hosts (ADR 0006, ADR 0009).
+    Unrestricted,
 }
 
 impl EgressPolicy {

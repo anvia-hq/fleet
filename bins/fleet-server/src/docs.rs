@@ -761,6 +761,14 @@ fn openapi_core_schemas() -> Value {
                             "items": { "type": "string", "example": "api.openai.com" }
                         }
                     }
+                },
+                {
+                    "type": "object",
+                    "description": "Any public host on any port through the host proxy. Requires the operator flag --allow-unrestricted-egress and cannot be combined with secrets.",
+                    "required": ["mode"],
+                    "properties": {
+                        "mode": { "const": "unrestricted" }
+                    }
                 }
             ]
         },

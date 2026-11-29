@@ -34,6 +34,7 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 pub fn is_egress_allowed(policy: &EgressPolicy, host: &str) -> bool {
     match policy {
         EgressPolicy::Disabled => false,
+        EgressPolicy::Unrestricted => normalize_host(host).is_some(),
         EgressPolicy::Allowlist { hosts } => hosts
             .iter()
             .any(|pattern| host_matches_pattern(host, pattern)),
@@ -73,5 +74,11 @@ mod tests {
         assert!(is_egress_allowed(&policy, "api.github.com"));
         assert!(is_egress_allowed(&policy, "static.crates.io"));
         assert!(!is_egress_allowed(&policy, "evil.example.com"));
+
+        assert!(is_egress_allowed(
+            &EgressPolicy::Unrestricted,
+            "anything.example.org"
+        ));
+        assert!(!is_egress_allowed(&EgressPolicy::Unrestricted, "bad host"));
     }
 }

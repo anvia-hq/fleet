@@ -54,6 +54,9 @@ fn build_harness(allow_secret: bool) -> Result<Harness, Box<dyn std::error::Erro
         api_token: None,
         allowed_secret_envs: vec![],
         workspace_root: ws_root,
+        allow_unrestricted_egress: false,
+        default_image: "alpine:3.20".into(),
+        default_owner: None,
         allow_explicit_rw_mounts: false,
         enable_docs: false,
     })?;

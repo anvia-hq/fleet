@@ -12,7 +12,7 @@ pub use model::{
     SandboxRecord, SandboxSource, Snapshot, SnapshotDiskOutcome, SnapshotOptions, VmCapabilities,
     VmHandle, VmLaunchSpec, WorkspaceDiff,
 };
-pub use net::{is_blocked_ip, is_valid_host_pattern, normalize_host};
+pub use net::{IpCidr, OperatorNetPolicy, is_blocked_ip, is_valid_host_pattern, normalize_host};
 pub use policy::{EgressPolicy, ResourceLimits, SecretBinding, WorkspaceMountMode};
 pub use ports::{
     Clock, ExecChunkSink, NetworkDriver, PtyOutputEvent, PtyReader, PtySession, PtyWriter,

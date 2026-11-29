@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use fleet_core::{CoreError, VmDriver};
+use fleet_core::{IpCidr, OperatorNetPolicy};
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_net::{HostNetworkDriver, SecretVault};
 use fleet_storage::LocalStorageDriver;
@@ -26,6 +27,52 @@ pub enum DriverKind {
     Mock,
 }
 
+/// Operator network flags shared by `fleet-server` and `fleet-mcp` (ADR 0009). Sandbox owners
+/// cannot set any of these.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct NetworkArgs {
+    /// CIDR or IP that sandboxes may reach even though it is normally blocked (loopback, LAN,
+    /// 100.64.0.0/10 mesh). Repeatable or comma separated. Everything else stays blocked.
+    #[arg(
+        long = "allow-egress-cidr",
+        env = "FLEET_ALLOW_EGRESS_CIDRS",
+        value_delimiter = ','
+    )]
+    pub allow_egress_cidrs: Vec<String>,
+
+    /// Extra `CONNECT` port sandboxes may tunnel to besides 443 (repeatable or comma separated).
+    #[arg(
+        long = "allow-connect-port",
+        env = "FLEET_ALLOW_CONNECT_PORTS",
+        value_delimiter = ','
+    )]
+    pub allow_connect_ports: Vec<u16>,
+
+    /// Let API/MCP clients create sandboxes with `egress.mode = "unrestricted"` (disabled by default).
+    #[arg(long, env = "FLEET_ALLOW_UNRESTRICTED_EGRESS")]
+    pub allow_unrestricted_egress: bool,
+}
+
+impl NetworkArgs {
+    /// Parses the CIDR list into the engine-facing policy, rejecting malformed entries.
+    pub fn operator_policy(&self) -> Result<OperatorNetPolicy, String> {
+        let mut allowed_cidrs = Vec::with_capacity(self.allow_egress_cidrs.len());
+        for raw in &self.allow_egress_cidrs {
+            let cidr = raw
+                .parse::<IpCidr>()
+                .map_err(|err| format!("invalid --allow-egress-cidr '{raw}': {err}"))?;
+            allowed_cidrs.push(cidr);
+        }
+        if self.allow_connect_ports.contains(&0) {
+            return Err("--allow-connect-port must not be 0".into());
+        }
+        Ok(OperatorNetPolicy {
+            allowed_cidrs,
+            extra_connect_ports: self.allow_connect_ports.clone(),
+        })
+    }
+}
+
 /// Driver and storage options resolved from CLI flags or environment variables.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeOptions {
@@ -38,6 +85,7 @@ pub struct RuntimeOptions {
     pub firecracker_initrd: Option<PathBuf>,
     pub firecracker_rootfs: Option<PathBuf>,
     pub run_dir: Option<PathBuf>,
+    pub operator_net: OperatorNetPolicy,
 }
 
 /// Fully wired engine plus the secret vault that backs its network driver.
@@ -54,10 +102,10 @@ pub async fn build_runtime(opts: RuntimeOptions) -> Result<Runtime, Box<dyn std:
     let vault = SecretVault::new();
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
-    let network = Arc::new(HostNetworkDriver::new(
-        vault.clone(),
-        data_dir.join("certs"),
-    ));
+    let network = Arc::new(
+        HostNetworkDriver::new(vault.clone(), data_dir.join("certs"))
+            .with_operator_policy(opts.operator_net.clone()),
+    );
     let engine = Arc::new(
         FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
             .with_network(network),

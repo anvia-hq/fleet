@@ -36,6 +36,13 @@ fn build_harness() -> Result<TestHarness, Box<dyn std::error::Error>> {
 }
 
 fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std::error::Error>> {
+    build_harness_with(enable_docs, |_| {})
+}
+
+fn build_harness_with(
+    enable_docs: bool,
+    tweak: impl FnOnce(&mut ServerConfig),
+) -> Result<TestHarness, Box<dyn std::error::Error>> {
     let tmp = TempDir(
         std::env::temp_dir().join(format!("fleet-srv-test-{}", uuid::Uuid::new_v4().simple())),
     );
@@ -60,18 +67,20 @@ fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std
         .with_network(network),
     );
 
-    let state = Arc::new(
-        ServerState::new(ServerConfig {
-            engine,
-            vault: vault.clone(),
-            api_token: Some(TEST_TOKEN.into()),
-            allowed_secret_envs: vec![],
-            workspace_root: ws_root.clone(),
-            allow_explicit_rw_mounts: false,
-            enable_docs,
-        })?
-        .with_host_secret("OPENAI_API_KEY", RAW_SECRET),
-    );
+    let mut config = ServerConfig {
+        engine,
+        vault: vault.clone(),
+        api_token: Some(TEST_TOKEN.into()),
+        allowed_secret_envs: vec![],
+        workspace_root: ws_root.clone(),
+        allow_unrestricted_egress: false,
+        default_image: "alpine:3.20".into(),
+        default_owner: None,
+        allow_explicit_rw_mounts: false,
+        enable_docs,
+    };
+    tweak(&mut config);
+    let state = Arc::new(ServerState::new(config)?.with_host_secret("OPENAI_API_KEY", RAW_SECRET));
 
     Ok(TestHarness {
         _tmp: tmp,
@@ -1082,5 +1091,51 @@ async fn openapi_spec_and_scalar_docs_serve_valid_schema_and_respect_toggle()
     assert_eq!(s1, StatusCode::NOT_FOUND);
     assert_eq!(s2, StatusCode::NOT_FOUND);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrestricted_egress_needs_the_operator_flag_and_never_mixes_with_secrets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let denied = build_harness()?;
+    let (status, _, body) = send(
+        &denied.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "open-1", "egress": { "mode": "unrestricted" } })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("allow-unrestricted-egress"));
+
+    let allowed = build_harness_with(true, |cfg| cfg.allow_unrestricted_egress = true)?;
+    let (status, _, body) = send(
+        &allowed.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "open-1", "egress": { "mode": "unrestricted" } })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, _, body) = send(
+        &allowed.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({
+            "id": "open-2",
+            "egress": { "mode": "unrestricted" },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains(RAW_SECRET));
     Ok(())
 }
