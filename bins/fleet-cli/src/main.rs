@@ -1,4 +1,5 @@
 mod terminal;
+mod top;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -269,6 +270,20 @@ enum Command {
 
         #[arg(long)]
         all: bool,
+    },
+
+    /// Live read-only dashboard of sandboxes, snapshots, and per-VM CPU/memory (like btop).
+    Top {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        /// Show every owner's sandboxes instead of only the current owner's.
+        #[arg(long)]
+        all: bool,
+
+        /// Refresh interval in milliseconds (minimum 250).
+        #[arg(long, default_value_t = 2000)]
+        interval_ms: u64,
     },
 
     /// Show file changes made inside a sandbox's CoW workspace fork.
@@ -1089,6 +1104,20 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     println!("{}\t{}\t{}\t{}", r.id, r.owner_id, r.state, r.driver);
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Top {
+            owner,
+            all,
+            interval_ms,
+        } => {
+            let filter = if all {
+                None
+            } else {
+                Some(resolve_owner(owner)?)
+            };
+            let interval = std::time::Duration::from_millis(interval_ms.max(top::MIN_INTERVAL_MS));
+            top::run(&engine, filter, interval).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Diff { sandbox_id, owner } => {
