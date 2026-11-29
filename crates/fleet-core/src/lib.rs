@@ -6,8 +6,9 @@ pub mod state;
 
 pub use error::CoreError;
 pub use model::{
-    BackendAbiVersion, DiskSnapshotRef, ExecOutcome, MemorySnapshotRef, SandboxConfig,
-    SandboxRecord, SandboxSource, Snapshot, VmCapabilities, VmHandle,
+    BackendAbiVersion, DiffEntry, DiffKind, DiskSnapshotRef, ExecOutcome, ImageSummary,
+    MemorySnapshotRef, SandboxConfig, SandboxRecord, SandboxSource, Snapshot, VmCapabilities,
+    VmHandle, WorkspaceDiff,
 };
 pub use policy::{EgressPolicy, ResourceLimits, SecretBinding, WorkspaceMountMode};
 pub use ports::{Clock, NetworkDriver, SecretProvider, StorageDriver, VmDriver};

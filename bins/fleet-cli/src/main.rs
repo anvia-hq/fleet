@@ -5,16 +5,36 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use fleet_core::{CoreError, ResourceLimits, SandboxConfig, SandboxSource, VmDriver};
-use fleet_engine::FleetEngine;
+use fleet_core::{
+    CoreError, DiffKind, ResourceLimits, SandboxConfig, SandboxSource, VmDriver, WorkspaceMountMode,
+};
+use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_proto::{ExecRequest, OwnerId, SandboxId, WorkspaceId};
+use fleet_storage::LocalStorageDriver;
 use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliDriver {
-    Mock,
     Shim,
+    Mock,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMountMode {
+    Cow,
+    Ro,
+    Rw,
+}
+
+impl From<CliMountMode> for WorkspaceMountMode {
+    fn from(mode: CliMountMode) -> Self {
+        match mode {
+            CliMountMode::Cow => Self::CowFork,
+            CliMountMode::Ro => Self::ReadOnly,
+            CliMountMode::Rw => Self::ExplicitReadWrite,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -28,9 +48,13 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
-    /// VMM driver backend to use.
-    #[arg(long, global = true, value_enum, default_value_t = CliDriver::Mock, env = "FLEET_DRIVER")]
+    /// VMM driver backend to use (`shim` supports persistent multi-command workflows).
+    #[arg(long, global = true, value_enum, default_value_t = CliDriver::Shim, env = "FLEET_DRIVER")]
     driver: CliDriver,
+
+    /// Data directory for SQLite WAL metadata and content-addressed storage.
+    #[arg(long, global = true, env = "FLEET_HOME")]
+    data_dir: Option<PathBuf>,
 
     /// Path to the `fleet-shim` binary (used when `--driver shim`).
     #[arg(long, global = true, env = "FLEET_SHIM_BIN")]
@@ -49,7 +73,125 @@ enum Command {
     /// Show runtime and active VMM driver capabilities.
     Info,
 
-    /// Create an ephemeral sandbox, run a command, and tear the sandbox down cleanly.
+    /// Manage cached OCI container images.
+    Image {
+        #[command(subcommand)]
+        action: ImageCommand,
+    },
+
+    /// Create and start a persistent sandbox tracked in SQLite WAL state.
+    Create {
+        #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
+        image: String,
+
+        #[arg(long)]
+        id: Option<SandboxId>,
+
+        #[arg(long, default_value = "default")]
+        workspace: WorkspaceId,
+
+        /// Host workspace directory to fork via copy-on-write.
+        #[arg(long)]
+        workspace_dir: Option<PathBuf>,
+
+        #[arg(long, value_enum, default_value_t = CliMountMode::Cow)]
+        mount_mode: CliMountMode,
+
+        /// Sandbox owner identifier (defaults to sanitized `$USER` or `local`).
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long, default_value_t = 2)]
+        cpu: u8,
+
+        #[arg(long, default_value_t = 512)]
+        mem: u32,
+
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+
+        #[arg(long)]
+        idle_timeout_ms: Option<u64>,
+    },
+
+    /// Execute a command inside an existing running sandbox.
+    Exec {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Environment variables in KEY=VALUE format (repeatable).
+        #[arg(long = "env", value_parser = parse_env_pair)]
+        env_vars: Vec<(String, String)>,
+
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+
+        #[arg(required = true, last = true)]
+        cmd: Vec<String>,
+    },
+
+    /// List tracked sandboxes (defaults to current owner unless `--all` is passed).
+    Ls {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Show file changes made inside a sandbox's CoW workspace fork.
+    Diff {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Export reviewed changes from a sandbox's CoW workspace fork to a target directory.
+    Export {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        out: PathBuf,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Stop a running sandbox.
+    Stop {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Destroy a sandbox and clean up its isolated storage.
+    Rm {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Reconcile dead shims and reap TTL/idle-expired sandboxes.
+    Reap {
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Create an ephemeral sandbox, run one command, and tear the sandbox down cleanly.
     Run {
         #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
         image: String,
@@ -60,7 +202,9 @@ enum Command {
         #[arg(long, default_value = "default")]
         workspace: WorkspaceId,
 
-        /// Sandbox owner identifier (defaults to sanitized `$USER` or `local`).
+        #[arg(long)]
+        workspace_dir: Option<PathBuf>,
+
         #[arg(long)]
         owner: Option<OwnerId>,
 
@@ -86,10 +230,17 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ImageCommand {
+    /// Pull an OCI image into the local content-addressed cache.
+    Pull { reference: String },
+}
+
 #[derive(Debug, Serialize)]
 struct InfoOutput {
     version: &'static str,
     driver: &'static str,
+    data_dir: String,
     capabilities: fleet_core::VmCapabilities,
 }
 
@@ -102,6 +253,12 @@ struct RunOutput {
     timed_out: bool,
     stdout: String,
     stderr: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DestroyOutput {
+    sandbox_id: SandboxId,
+    destroyed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,24 +300,216 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let engine = build_engine(cli.driver, cli.shim_bin, cli.run_dir)?;
+    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+
+    // Handle read-only `info` without creating `data_dir`, `state.db`, or store directories.
+    if matches!(cli.command, Command::Info) {
+        let vm_driver = build_vm_driver(cli.driver, cli.shim_bin, cli.run_dir)?;
+        let info = InfoOutput {
+            version: env!("CARGO_PKG_VERSION"),
+            driver: vm_driver.name(),
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            capabilities: vm_driver.capabilities(),
+        };
+        if cli.json {
+            println!("{}", serde_json::to_string(&info)?);
+        } else {
+            println!(
+                "fleet {} (driver: {}, data_dir: {})",
+                info.version, info.driver, info.data_dir
+            );
+            println!(
+                "capabilities: disk_snapshot={} live_memory_snapshot={} warm_pool={}",
+                info.capabilities.disk_snapshot,
+                info.capabilities.live_memory_snapshot,
+                info.capabilities.warm_pool
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let engine = build_engine(cli.driver, &data_dir, cli.shim_bin, cli.run_dir)?;
 
     match cli.command {
-        Command::Info => {
-            let info = InfoOutput {
-                version: env!("CARGO_PKG_VERSION"),
-                driver: engine.driver_name(),
-                capabilities: engine.driver_capabilities(),
-            };
+        Command::Info => unreachable!("handled above"),
+        Command::Image {
+            action: ImageCommand::Pull { reference },
+        } => {
+            let summary = engine.pull_image(&reference).await?;
             if cli.json {
-                println!("{}", serde_json::to_string(&info)?);
+                println!("{}", serde_json::to_string(&summary)?);
             } else {
-                println!("fleet {} (driver: {})", info.version, info.driver);
                 println!(
-                    "capabilities: disk_snapshot={} live_memory_snapshot={} warm_pool={}",
-                    info.capabilities.disk_snapshot,
-                    info.capabilities.live_memory_snapshot,
-                    info.capabilities.warm_pool
+                    "pulled {} ({}, {} layers, {} bytes)",
+                    summary.reference, summary.digest, summary.layer_count, summary.total_bytes
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Create {
+            image,
+            id,
+            workspace,
+            workspace_dir,
+            mount_mode,
+            owner,
+            cpu,
+            mem,
+            ttl_ms,
+            idle_timeout_ms,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let sandbox_id = match id {
+                Some(id) => id,
+                None => generate_sandbox_id()?,
+            };
+            let mut config = SandboxConfig::new(
+                sandbox_id,
+                workspace,
+                owner,
+                SandboxSource::Image { reference: image },
+            );
+            config.workspace_path = workspace_dir.map(|p| p.to_string_lossy().into_owned());
+            config.workspace_mount = mount_mode.into();
+            config.limits = ResourceLimits {
+                vcpus: cpu,
+                memory_mib: mem,
+                ..ResourceLimits::default()
+            };
+            if let Some(ttl) = ttl_ms {
+                config.ttl_ms = ttl;
+            }
+            if let Some(idle) = idle_timeout_ms {
+                config.idle_timeout_ms = idle;
+            }
+
+            let record = engine.create(config).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({}, driver={})", record.id, record.state, record.driver);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Exec {
+            sandbox_id,
+            owner,
+            cwd,
+            env_vars,
+            timeout_ms,
+            cmd,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let exec_req = build_exec_request(cmd, cwd, env_vars, timeout_ms);
+            let outcome = engine.exec(&sandbox_id, Some(&owner), exec_req).await?;
+            render_run_outcome(
+                cli.json,
+                sandbox_id,
+                engine.driver_name().to_string(),
+                &outcome,
+            )?;
+            Ok(exit_code_from_i32(outcome.exit_code))
+        }
+        Command::Ls { owner, all } => {
+            let filter = if all {
+                None
+            } else {
+                Some(resolve_owner(owner)?)
+            };
+            let records = engine.list(filter.as_ref()).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&records)?);
+            } else if records.is_empty() {
+                println!("no sandboxes");
+            } else {
+                for r in records {
+                    println!("{}\t{}\t{}\t{}", r.id, r.owner_id, r.state, r.driver);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Diff { sandbox_id, owner } => {
+            let owner = resolve_owner(owner)?;
+            let diff = engine.diff(&sandbox_id, Some(&owner)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&diff)?);
+            } else if diff.entries.is_empty() {
+                println!("no changes");
+            } else {
+                for entry in diff.entries {
+                    let prefix = match entry.kind {
+                        DiffKind::Added => "A",
+                        DiffKind::Modified => "M",
+                        DiffKind::Deleted => "D",
+                    };
+                    println!("{prefix}\t{}", entry.path);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Export {
+            sandbox_id,
+            out,
+            owner,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let out_str = out.to_string_lossy();
+            let diff = engine.export(&sandbox_id, Some(&owner), &out_str).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&diff)?);
+            } else {
+                println!(
+                    "exported {} change(s) to {}",
+                    diff.entries.len(),
+                    out.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Stop { sandbox_id, owner } => {
+            let owner = resolve_owner(owner)?;
+            let record = engine.stop(&sandbox_id, Some(&owner)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({})", record.id, record.state);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rm {
+            sandbox_id,
+            owner,
+            force,
+        } => {
+            let owner = resolve_owner(owner)?;
+            engine.destroy(&sandbox_id, Some(&owner), force).await?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&DestroyOutput {
+                        sandbox_id,
+                        destroyed: true,
+                    })?
+                );
+            } else {
+                println!("removed {sandbox_id}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Reap { owner, all } => {
+            let filter = if all {
+                None
+            } else {
+                Some(resolve_owner(owner)?)
+            };
+            let report = engine.reconcile(filter.as_ref()).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!(
+                    "reconciled: marked_failed={} reaped_expired={}",
+                    report.marked_failed.len(),
+                    report.reaped_expired.len()
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -169,6 +518,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             image,
             id,
             workspace,
+            workspace_dir,
             owner,
             cpu,
             mem,
@@ -177,10 +527,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             timeout_ms,
             cmd,
         } => {
-            let owner = match owner {
-                Some(explicit) => explicit,
-                None => default_owner_id()?,
-            };
+            let owner = resolve_owner(owner)?;
             let sandbox_id = match id {
                 Some(id) => id,
                 None => generate_sandbox_id()?,
@@ -191,6 +538,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 owner.clone(),
                 SandboxSource::Image { reference: image },
             );
+            config.workspace_path = workspace_dir.map(|p| p.to_string_lossy().into_owned());
             config.limits = ResourceLimits {
                 vcpus: cpu,
                 memory_mib: mem,
@@ -222,12 +570,12 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
-fn build_engine(
+fn build_vm_driver(
     driver: CliDriver,
     shim_bin: Option<PathBuf>,
     run_dir: Option<PathBuf>,
-) -> Result<FleetEngine, CoreError> {
-    let vm_driver: Arc<dyn VmDriver> = match driver {
+) -> Result<Arc<dyn VmDriver>, CoreError> {
+    Ok(match driver {
         CliDriver::Mock => Arc::new(MockVmDriver::new()),
         CliDriver::Shim => {
             let binary = resolve_shim_binary(shim_bin)?;
@@ -236,8 +584,44 @@ fn build_engine(
                 binary, dir, "mock",
             )))
         }
+    })
+}
+
+fn build_engine(
+    driver: CliDriver,
+    data_dir: &std::path::Path,
+    shim_bin: Option<PathBuf>,
+    run_dir: Option<PathBuf>,
+) -> Result<FleetEngine, CoreError> {
+    let vm_driver = build_vm_driver(driver, shim_bin, run_dir)?;
+    let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
+    let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
+    Ok(FleetEngine::with_storage(
+        vm_driver,
+        store,
+        storage,
+        Arc::new(SystemClock),
+    ))
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("fleet");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".local/share/fleet");
+        }
+    }
+    let user_slug = sanitize_id_fragment(&std::env::var("USER").unwrap_or_default());
+    let suffix = if user_slug.is_empty() {
+        "local".to_string()
+    } else {
+        user_slug
     };
-    Ok(FleetEngine::new(vm_driver))
+    PathBuf::from(format!("/tmp/fleet-data-{suffix}"))
 }
 
 /// Picks a short, user-scoped runtime directory that fits well under macOS's 104-byte `sun_path` cap.
@@ -257,7 +641,10 @@ fn default_run_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/fleet-{suffix}"))
 }
 
-fn default_owner_id() -> Result<OwnerId, CoreError> {
+fn resolve_owner(explicit: Option<OwnerId>) -> Result<OwnerId, CoreError> {
+    if let Some(owner) = explicit {
+        return Ok(owner);
+    }
     let sanitized = sanitize_id_fragment(&std::env::var("USER").unwrap_or_default());
     let candidate = if sanitized.is_empty() {
         "local".to_string()

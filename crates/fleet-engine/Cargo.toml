@@ -1,6 +1,6 @@
 [package]
 name = "fleet-engine"
-description = "Orchestration engine wiring fleet-core, drivers, state store, and reconciler"
+description = "Orchestration engine wiring fleet-core, drivers, SQLite WAL state store, and reconciler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,15 +8,19 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 fleet-core.workspace = true
 fleet-proto.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+fleet-storage.workspace = true
 fleet-vmm.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "fleet-storage"
+description = "OCI image puller, content-addressed store, and cross-platform CoW workspace/snapshot storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+fleet-core.workspace = true
+fleet-proto.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "sync"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[lints.rust]
+# Only the narrow macOS `cow::macos_ffi` clonefile wrapper opts in via `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use fleet_proto::{ExecRequest, SandboxId, SnapshotId};
 
 use crate::{
-    CoreError, DiskSnapshotRef, EgressPolicy, ExecOutcome, SandboxConfig, SecretBinding,
-    VmCapabilities, VmHandle,
+    CoreError, DiskSnapshotRef, EgressPolicy, ExecOutcome, ImageSummary, SandboxConfig,
+    SecretBinding, VmCapabilities, VmHandle, WorkspaceDiff,
 };
 
 /// Monotonic/wall clock port so domain orchestration stays deterministically testable.
@@ -29,12 +29,27 @@ pub trait VmDriver: Send + Sync {
     async fn is_alive(&self, handle: &VmHandle) -> Result<bool, CoreError>;
 }
 
-/// Pluggable storage and copy-on-write snapshot port (implemented in Phase 2).
+/// Pluggable storage, OCI image cache, and copy-on-write snapshot/workspace port.
 #[async_trait]
 pub trait StorageDriver: Send + Sync {
+    async fn pull_image(&self, reference: &str) -> Result<ImageSummary, CoreError>;
+
     async fn prepare_rootfs(&self, config: &SandboxConfig) -> Result<String, CoreError>;
 
     async fn fork_workspace(&self, config: &SandboxConfig) -> Result<Option<String>, CoreError>;
+
+    async fn diff_workspace(
+        &self,
+        sandbox_id: &SandboxId,
+        base_workspace: &str,
+    ) -> Result<WorkspaceDiff, CoreError>;
+
+    async fn export_workspace(
+        &self,
+        sandbox_id: &SandboxId,
+        base_workspace: &str,
+        dest_dir: &str,
+    ) -> Result<WorkspaceDiff, CoreError>;
 
     async fn snapshot_disk(
         &self,

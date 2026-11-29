@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use fleet_core::{
-    Clock, CoreError, ExecOutcome, SandboxConfig, SandboxRecord, SandboxState, VmCapabilities,
-    VmDriver,
+    Clock, CoreError, ExecOutcome, ImageSummary, SandboxConfig, SandboxRecord, SandboxState,
+    StorageDriver, VmCapabilities, VmDriver, WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_proto::{ExecRequest, OwnerId, SandboxId};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ pub struct ReconcileReport {
 pub struct FleetEngine {
     driver: Arc<dyn VmDriver>,
     store: Arc<dyn SandboxStore>,
+    storage: Option<Arc<dyn StorageDriver>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -43,6 +44,22 @@ impl FleetEngine {
         Self {
             driver,
             store,
+            storage: None,
+            clock,
+        }
+    }
+
+    #[must_use]
+    pub fn with_storage(
+        driver: Arc<dyn VmDriver>,
+        store: Arc<dyn SandboxStore>,
+        storage: Arc<dyn StorageDriver>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            driver,
+            store,
+            storage: Some(storage),
             clock,
         }
     }
@@ -55,6 +72,11 @@ impl FleetEngine {
     #[must_use]
     pub fn driver_capabilities(&self) -> VmCapabilities {
         self.driver.capabilities()
+    }
+
+    pub async fn pull_image(&self, reference: &str) -> Result<ImageSummary, CoreError> {
+        let storage = self.require_storage()?;
+        storage.pull_image(reference).await
     }
 
     pub async fn create(&self, config: SandboxConfig) -> Result<SandboxRecord, CoreError> {
@@ -70,6 +92,10 @@ impl FleetEngine {
             driver: self.driver.name().to_string(),
             shim_pid: None,
             control_socket: None,
+            rootfs_path: None,
+            workspace_path: config.workspace_path.clone(),
+            workspace_mount: config.workspace_mount,
+            workspace_fork_path: None,
             created_at_ms: now,
             last_active_at_ms: now,
             ttl_ms: config.ttl_ms,
@@ -83,8 +109,30 @@ impl FleetEngine {
         };
         self.store.insert(entry.clone()).await?;
 
+        if let Some(storage) = &self.storage {
+            match storage.prepare_rootfs(&config).await {
+                Ok(rootfs) => entry.record.rootfs_path = Some(rootfs),
+                Err(err) => {
+                    self.mark_create_failed(&mut entry).await;
+                    return Err(err);
+                }
+            }
+            match storage.fork_workspace(&config).await {
+                Ok(fork_path) => entry.record.workspace_fork_path = fork_path,
+                Err(err) => {
+                    self.mark_create_failed(&mut entry).await;
+                    return Err(err);
+                }
+            }
+        }
+
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
-        self.store.update(entry.clone()).await?;
+        if let Err(err) = self.store.update(entry.clone()).await {
+            if let Some(storage) = &self.storage {
+                let _ = storage.cleanup_sandbox(&config.id).await;
+            }
+            return Err(err);
+        }
 
         match self.driver.start(&config).await {
             Ok(handle) => {
@@ -99,17 +147,34 @@ impl FleetEngine {
                 entry.handle = Some(handle.clone());
                 if let Err(err) = self.store.update(entry.clone()).await {
                     let _ = self.driver.stop(&handle).await;
+                    if let Some(storage) = &self.storage {
+                        let _ = storage.cleanup_sandbox(&config.id).await;
+                    }
                     return Err(err);
                 }
                 info!(sandbox_id = %entry.record.id, driver = %entry.record.driver, "sandbox started");
                 Ok(entry.record)
             }
             Err(err) => {
-                entry.record.state = entry.record.state.transition_to(SandboxState::Failed)?;
-                let _ = self.store.update(entry).await;
+                self.mark_create_failed(&mut entry).await;
                 Err(err)
             }
         }
+    }
+
+    async fn mark_create_failed(&self, entry: &mut StoredSandbox) {
+        if let Some(storage) = &self.storage {
+            let _ = storage.cleanup_sandbox(&entry.record.id).await;
+        }
+        if let Ok(failed) = entry.record.state.transition_to(SandboxState::Failed) {
+            entry.record.state = failed;
+        }
+        entry.record.rootfs_path = None;
+        entry.record.workspace_fork_path = None;
+        entry.record.shim_pid = None;
+        entry.record.control_socket = None;
+        entry.handle = None;
+        let _ = self.store.update(entry.clone()).await;
     }
 
     pub async fn get(
@@ -155,6 +220,29 @@ impl FleetEngine {
             .touch_last_active(id, self.clock.now_ms())
             .await?;
         Ok(outcome)
+    }
+
+    pub async fn diff(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+    ) -> Result<WorkspaceDiff, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(id, owner).await?;
+        let base_workspace = validate_diffable_workspace(&entry.record)?;
+        storage.diff_workspace(id, base_workspace).await
+    }
+
+    pub async fn export(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        dest_dir: &str,
+    ) -> Result<WorkspaceDiff, CoreError> {
+        let storage = self.require_storage()?;
+        let entry = self.load_owned(id, owner).await?;
+        let base_workspace = validate_diffable_workspace(&entry.record)?;
+        storage.export_workspace(id, base_workspace, dest_dir).await
     }
 
     pub async fn sync_fs(&self, id: &SandboxId, owner: Option<&OwnerId>) -> Result<(), CoreError> {
@@ -224,22 +312,44 @@ impl FleetEngine {
         force: bool,
     ) -> Result<(), CoreError> {
         let mut entry = self.load_owned(id, owner).await?;
-        if matches!(
-            entry.record.state,
-            SandboxState::Running | SandboxState::Starting
-        ) {
-            if !force {
+        match entry.record.state {
+            SandboxState::Running | SandboxState::Starting => {
+                if !force {
+                    return Err(CoreError::UnexpectedState {
+                        sandbox_id: id.clone(),
+                        state: entry.record.state,
+                        expected: "stopped or failed (pass force=true to stop active sandbox)",
+                    });
+                }
+                let _ = self.stop(id, owner).await?;
+                entry = self.load_owned(id, owner).await?;
+            }
+            SandboxState::Stopped | SandboxState::Failed => {}
+            other => {
                 return Err(CoreError::UnexpectedState {
                     sandbox_id: id.clone(),
-                    state: entry.record.state,
-                    expected: "stopped or failed (pass force=true to stop active sandbox)",
+                    state: other,
+                    expected: "stopped or failed",
                 });
             }
-            let _ = self.stop(id, owner).await?;
-            entry = self.load_owned(id, owner).await?;
         }
 
-        let _ = entry.record.state.transition_to(SandboxState::Destroyed)?;
+        // Atomically claim the terminal Destroyed state before cleaning up storage and deleting metadata.
+        let claimed = self
+            .store
+            .transition_if_state(id, entry.record.state, SandboxState::Destroyed, true)
+            .await?;
+        if claimed.is_none() {
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: id.clone(),
+                state: entry.record.state,
+                expected: "unchanged stopped/failed state for atomic destroy",
+            });
+        }
+
+        if let Some(storage) = &self.storage {
+            storage.cleanup_sandbox(id).await?;
+        }
         self.store.remove(id).await?;
         info!(sandbox_id = %id, "sandbox destroyed");
         Ok(())
@@ -290,6 +400,12 @@ impl FleetEngine {
         Ok(report)
     }
 
+    fn require_storage(&self) -> Result<&Arc<dyn StorageDriver>, CoreError> {
+        self.storage
+            .as_ref()
+            .ok_or_else(|| CoreError::Storage("no StorageDriver configured on FleetEngine".into()))
+    }
+
     async fn load_owned(
         &self,
         id: &SandboxId,
@@ -313,18 +429,49 @@ impl FleetEngine {
     }
 }
 
+fn validate_diffable_workspace(record: &SandboxRecord) -> Result<&str, CoreError> {
+    if !matches!(record.state, SandboxState::Running | SandboxState::Stopped) {
+        return Err(CoreError::UnexpectedState {
+            sandbox_id: record.id.clone(),
+            state: record.state,
+            expected: "running or stopped",
+        });
+    }
+    if record.workspace_mount != WorkspaceMountMode::CowFork || record.workspace_fork_path.is_none()
+    {
+        return Err(CoreError::InvalidConfig(
+            "diff/export requires a sandbox created with a CoW workspace fork",
+        ));
+    }
+    record
+        .workspace_path
+        .as_deref()
+        .ok_or(CoreError::InvalidConfig(
+            "sandbox was created without a workspace_path",
+        ))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use async_trait::async_trait;
-    use fleet_core::{SandboxSource, VmHandle};
+    use fleet_core::{DiffEntry, DiffKind, SandboxSource, VmHandle};
     use fleet_proto::WorkspaceId;
+    use fleet_storage::LocalStorageDriver;
     use fleet_vmm::MockVmDriver;
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::FixedClock;
+    use crate::{FixedClock, SqliteSandboxStore};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn test_config(id: &str, owner: &str) -> Result<SandboxConfig, CoreError> {
         Ok(SandboxConfig::new(
@@ -361,7 +508,6 @@ mod tests {
         engine.sync_fs(&record.id, Some(&owner)).await?;
         assert_eq!(driver.sync_count(&record.id).await, 1);
 
-        // Running sandbox cannot be destroyed without force.
         assert!(
             engine
                 .destroy(&record.id, Some(&owner), false)
@@ -375,6 +521,75 @@ mod tests {
 
         engine.destroy(&record.id, Some(&owner), false).await?;
         assert!(engine.get(&record.id, Some(&owner)).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_backed_engine_forks_diffs_exports_and_cleans_up()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-eng-ws-{}", uuid::Uuid::new_v4())));
+        let base_ws = tmp.0.join("repo");
+        let export_dir = tmp.0.join("exported");
+        std::fs::create_dir_all(&base_ws)?;
+        std::fs::write(base_ws.join("main.rs"), b"fn main() {}\n")?;
+
+        let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
+        let engine = FleetEngine::with_storage(
+            Arc::new(MockVmDriver::new()),
+            store,
+            storage,
+            Arc::new(SystemClock),
+        );
+
+        let owner = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_ws", "alice")?;
+        cfg.workspace_path = Some(base_ws.to_string_lossy().into_owned());
+
+        let record = engine.create(cfg).await?;
+        let fork_path = record
+            .workspace_fork_path
+            .as_deref()
+            .ok_or("expected workspace_fork_path")?;
+        let fork_dir = PathBuf::from(fork_path);
+        assert!(fork_dir.join("main.rs").exists());
+
+        std::fs::write(fork_dir.join("new.rs"), b"pub fn added() {}\n")?;
+        assert!(!base_ws.join("new.rs").exists());
+
+        let diff = engine.diff(&record.id, Some(&owner)).await?;
+        assert_eq!(
+            diff.entries,
+            vec![DiffEntry {
+                path: "new.rs".into(),
+                kind: DiffKind::Added,
+            }]
+        );
+
+        let exported = engine
+            .export(&record.id, Some(&owner), &export_dir.to_string_lossy())
+            .await?;
+        assert_eq!(exported, diff);
+        assert_eq!(
+            std::fs::read(export_dir.join("new.rs"))?,
+            b"pub fn added() {}\n"
+        );
+
+        // Non-CoW ReadOnly workspace mount must reject diff with InvalidConfig.
+        let mut ro_cfg = test_config("sbx_ro", "alice")?;
+        ro_cfg.workspace_path = Some(base_ws.to_string_lossy().into_owned());
+        ro_cfg.workspace_mount = WorkspaceMountMode::ReadOnly;
+        let ro_record = engine.create(ro_cfg).await?;
+        assert!(ro_record.workspace_fork_path.is_none());
+        assert!(matches!(
+            engine.diff(&ro_record.id, Some(&owner)).await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        engine.destroy(&record.id, Some(&owner), true).await?;
+        assert!(!fork_dir.exists());
+        engine.destroy(&ro_record.id, Some(&owner), true).await?;
         Ok(())
     }
 
@@ -566,7 +781,10 @@ mod tests {
         let cfg = test_config("sbx_fail", "alice")?;
         let id = cfg.id.clone();
         assert!(engine.create(cfg).await.is_err());
-        assert_eq!(engine.get(&id, None).await?.state, SandboxState::Failed);
+        let failed = engine.get(&id, None).await?;
+        assert_eq!(failed.state, SandboxState::Failed);
+        assert!(failed.rootfs_path.is_none());
+        assert!(failed.workspace_fork_path.is_none());
         Ok(())
     }
 }

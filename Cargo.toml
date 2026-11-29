@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/fleet-proto",
     "crates/fleet-core",
+    "crates/fleet-storage",
     "crates/fleet-vmm",
     "crates/fleet-agent",
     "crates/fleet-engine",
@@ -19,8 +20,13 @@ license = "Apache-2.0"
 [workspace.dependencies]
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tracing = "0.1"
@@ -29,6 +35,7 @@ uuid = { version = "1", features = ["v4"] }
 
 fleet-proto = { path = "crates/fleet-proto", default-features = false }
 fleet-core = { path = "crates/fleet-core" }
+fleet-storage = { path = "crates/fleet-storage" }
 fleet-vmm = { path = "crates/fleet-vmm" }
 fleet-agent = { path = "crates/fleet-agent" }
 fleet-engine = { path = "crates/fleet-engine" }

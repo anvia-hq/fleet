@@ -37,6 +37,9 @@ pub enum CoreError {
         expected: &'static str,
     },
 
+    #[error("storage error: {0}")]
+    Storage(String),
+
     #[error("driver error: {0}")]
     Driver(String),
 

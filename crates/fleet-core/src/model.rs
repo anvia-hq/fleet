@@ -32,6 +32,8 @@ pub struct SandboxConfig {
     pub workspace_id: WorkspaceId,
     pub owner_id: OwnerId,
     pub source: SandboxSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     pub workspace_mount: WorkspaceMountMode,
     pub limits: ResourceLimits,
     pub egress: EgressPolicy,
@@ -54,6 +56,7 @@ impl SandboxConfig {
             workspace_id,
             owner_id,
             source,
+            workspace_path: None,
             workspace_mount: WorkspaceMountMode::default(),
             limits: ResourceLimits::default(),
             egress: EgressPolicy::default(),
@@ -66,6 +69,13 @@ impl SandboxConfig {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         self.source.validate()?;
+        if let Some(path) = &self.workspace_path {
+            if path.trim().is_empty() || path.contains('\0') {
+                return Err(CoreError::InvalidConfig(
+                    "workspace_path must be non-empty and must not contain NUL",
+                ));
+            }
+        }
         self.limits.validate()?;
         self.egress.validate()?;
         for secret in &self.secrets {
@@ -125,6 +135,14 @@ pub struct SandboxRecord {
     pub driver: String,
     pub shim_pid: Option<u32>,
     pub control_socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default)]
+    pub workspace_mount: WorkspaceMountMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_fork_path: Option<String>,
     pub created_at_ms: u64,
     pub last_active_at_ms: u64,
     pub ttl_ms: u64,
@@ -180,4 +198,31 @@ pub struct Snapshot {
     pub memory: Option<MemorySnapshotRef>,
     pub backend_abi: BackendAbiVersion,
     pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub path: String,
+    pub kind: DiffKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiff {
+    pub entries: Vec<DiffEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSummary {
+    pub reference: String,
+    pub digest: String,
+    pub layer_count: usize,
+    pub total_bytes: u64,
 }
