@@ -227,6 +227,8 @@ async fn full_sandbox_lifecycle_through_tools() -> TestResult {
         )
         .await?;
     assert!(!err, "exec failed: {exec}");
+    assert!(exec["stdout"].is_string(), "stdout must be text: {exec}");
+    assert!(exec["stderr"].is_string(), "stderr must be text: {exec}");
 
     let (err, written) = c
         .tool(

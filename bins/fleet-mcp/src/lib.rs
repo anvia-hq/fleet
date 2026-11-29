@@ -136,6 +136,9 @@ impl McpServer {
         };
 
         Ok(match self.dispatch(call).await {
+            Ok((false, text)) if name == "sandbox_exec" => {
+                tool_result(false, &exec_output_as_text(&text))
+            }
             Ok((is_error, text)) => tool_result(is_error, &text),
             Err(message) => tool_result(true, &message),
         })
@@ -185,6 +188,28 @@ fn initialize_result(params: &Value) -> Value {
         "serverInfo": { "name": "fleet-mcp", "version": env!("CARGO_PKG_VERSION") },
         "instructions": INSTRUCTIONS
     })
+}
+
+/// The engine serializes exec `stdout`/`stderr` as arrays of byte values, which a model cannot read.
+/// Rewrites them as lossy UTF-8 strings; any other shape is returned untouched.
+fn exec_output_as_text(body: &str) -> String {
+    let Ok(Value::Object(mut outcome)) = serde_json::from_str::<Value>(body) else {
+        return body.to_string();
+    };
+    for key in ["stdout", "stderr"] {
+        let Some(Value::Array(items)) = outcome.get(key) else {
+            continue;
+        };
+        let bytes: Option<Vec<u8>> = items
+            .iter()
+            .map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+            .collect();
+        if let Some(bytes) = bytes {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            outcome.insert(key.to_string(), Value::String(text));
+        }
+    }
+    Value::Object(outcome).to_string()
 }
 
 fn tool_result(is_error: bool, text: &str) -> Value {
@@ -274,4 +299,33 @@ where
     drop(tx);
     let _ = writer_task.await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exec_output_as_text;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn exec_byte_arrays_become_text() {
+        let body =
+            json!({ "exit_code": 0, "stdout": [104, 105, 10], "stderr": [], "timed_out": false });
+        let out: Value =
+            serde_json::from_str(&exec_output_as_text(&body.to_string())).unwrap_or_default();
+        assert_eq!(out["stdout"], "hi\n");
+        assert_eq!(out["stderr"], "");
+        assert_eq!(out["exit_code"], 0);
+    }
+
+    #[test]
+    fn invalid_utf8_is_lossy_and_other_shapes_pass_through() {
+        let out: Value = serde_json::from_str(&exec_output_as_text(r#"{"stdout":[255,65]}"#))
+            .unwrap_or_default();
+        assert_eq!(out["stdout"], "\u{fffd}A");
+        assert_eq!(exec_output_as_text("not json"), "not json");
+        let untouched = r#"{"stdout":"already text","stderr":[300]}"#;
+        let out: Value = serde_json::from_str(&exec_output_as_text(untouched)).unwrap_or_default();
+        assert_eq!(out["stdout"], "already text");
+        assert_eq!(out["stderr"], json!([300]));
+    }
 }
