@@ -5,7 +5,7 @@ pub mod sqlite_store;
 pub mod store;
 
 pub use clock::{FixedClock, SystemClock};
-pub use engine::{FleetEngine, ReconcileReport};
+pub use engine::{FleetEngine, LeaseUpdate, MAX_LEASE_MS, ReconcileReport};
 pub use pool::WarmPool;
 pub use sqlite_store::SqliteSandboxStore;
-pub use store::{InMemorySandboxStore, SandboxStore, StoredSandbox};
+pub use store::{InMemorySandboxStore, LeaseChange, SandboxStore, StoredSandbox};

@@ -68,6 +68,10 @@ pub struct VmLaunchSpec {
     pub ca_cert_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_memory: Option<MemoryRestoreSpec>,
+    /// Per-sandbox writable block-device image that survives `stop` (Firecracker); the VMM reuses
+    /// it when present and seeds it from the base image otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_disk_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,15 +214,48 @@ pub struct SandboxRecord {
     pub created_at_ms: u64,
     pub last_active_at_ms: u64,
     pub ttl_ms: u64,
-    pub idle_timeout_ms: u64,
+    /// `None` disables idle reaping (externally managed sandboxes); the TTL still applies.
+    pub idle_timeout_ms: Option<u64>,
 }
 
 impl SandboxRecord {
     #[must_use]
     pub const fn is_expired(&self, now_ms: u64) -> bool {
         let ttl_deadline = self.created_at_ms.saturating_add(self.ttl_ms);
-        let idle_deadline = self.last_active_at_ms.saturating_add(self.idle_timeout_ms);
-        now_ms >= ttl_deadline || now_ms >= idle_deadline
+        if now_ms >= ttl_deadline {
+            return true;
+        }
+        match self.idle_timeout_ms {
+            Some(idle) => now_ms >= self.last_active_at_ms.saturating_add(idle),
+            None => false,
+        }
+    }
+}
+
+/// Non-secret sandbox settings persisted so a stopped sandbox can be started again.
+///
+/// Secret bindings are deliberately not stored: their real values live only in host memory and
+/// are dropped when the sandbox detaches (ADR 0006), so a sandbox that had any cannot be restarted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRuntimeConfig {
+    pub limits: ResourceLimits,
+    pub egress: EgressPolicy,
+    pub env: BTreeMap<String, String>,
+    pub had_secret_bindings: bool,
+    /// TTL window granted at creation; `start` grants a fresh window of this length.
+    pub ttl_ms: u64,
+}
+
+impl StoredRuntimeConfig {
+    #[must_use]
+    pub fn from_config(config: &SandboxConfig) -> Self {
+        Self {
+            limits: config.limits.clone(),
+            egress: config.egress.clone(),
+            env: config.env.clone(),
+            had_secret_bindings: !config.secrets.is_empty(),
+            ttl_ms: config.ttl_ms,
+        }
     }
 }
 

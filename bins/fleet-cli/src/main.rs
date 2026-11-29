@@ -286,6 +286,38 @@ enum Command {
         owner: Option<OwnerId>,
     },
 
+    /// Start a stopped sandbox from its preserved disk and workspace.
+    Start {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Extend a sandbox lease: new TTL from now, a new idle timeout, and/or a heartbeat.
+    Extend {
+        sandbox_id: SandboxId,
+
+        /// New TTL in milliseconds, measured from now.
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+
+        /// New idle timeout in milliseconds.
+        #[arg(long, conflicts_with = "no_idle_timeout")]
+        idle_timeout_ms: Option<u64>,
+
+        /// Disable idle reaping (the TTL still applies).
+        #[arg(long)]
+        no_idle_timeout: bool,
+
+        /// Record activity now (heartbeat).
+        #[arg(long)]
+        touch: bool,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
     /// Stop a running sandbox.
     Stop {
         sandbox_id: SandboxId,
@@ -1089,6 +1121,48 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     diff.entries.len(),
                     out.display()
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Start { sandbox_id, owner } => {
+            let owner = resolve_owner(owner)?;
+            let record = engine.start(&sandbox_id, Some(&owner)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({})", record.id, record.state);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Extend {
+            sandbox_id,
+            ttl_ms,
+            idle_timeout_ms,
+            no_idle_timeout,
+            touch,
+            owner,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let idle = if no_idle_timeout {
+                Some(None)
+            } else {
+                idle_timeout_ms.map(Some)
+            };
+            let record = engine
+                .update_lease(
+                    &sandbox_id,
+                    Some(&owner),
+                    fleet_engine::LeaseUpdate {
+                        ttl_ms,
+                        idle_timeout_ms: idle,
+                        touch,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({})", record.id, record.state);
             }
             Ok(ExitCode::SUCCESS)
         }

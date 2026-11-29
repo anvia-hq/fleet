@@ -197,6 +197,35 @@ fn catalog() -> Vec<ToolSpec> {
             destructive: false,
         },
         ToolSpec {
+            name: "sandbox_start",
+            description: "Start a stopped sandbox from its preserved disk and workspace. Grants a fresh TTL window. Not available for sandboxes created with secrets.",
+            schema: json!({
+                "type": "object",
+                "properties": { "sandbox_id": sandbox_id.clone() },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ToolSpec {
+            name: "sandbox_extend",
+            description: "Extend a sandbox's lease: set a new TTL measured from now, change or disable the idle timeout (idle_timeout_ms: null), and/or send a heartbeat (touch). Provide at least one.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "sandbox_id": sandbox_id.clone(),
+                    "ttl_ms": { "type": "integer", "minimum": 1, "description": "New TTL measured from now." },
+                    "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "New idle timeout, or null to disable idle reaping." },
+                    "touch": { "type": "boolean", "description": "Record activity now (heartbeat)." }
+                },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ToolSpec {
             name: "sandbox_destroy",
             description: "Permanently destroy a sandbox and its workspace fork.",
             schema: json!({
@@ -407,6 +436,28 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                 json!({}),
             )
         }
+        "sandbox_start" => {
+            only_keys(args, &["sandbox_id"])?;
+            post(
+                &format!("/v1/sandboxes/{}/start", sandbox_id(args)?),
+                json!({}),
+            )
+        }
+        "sandbox_extend" => {
+            only_keys(args, &["sandbox_id", "ttl_ms", "idle_timeout_ms", "touch"])?;
+            let id = sandbox_id(args)?;
+            let body = pick(args, &["ttl_ms", "idle_timeout_ms", "touch"]);
+            if body.is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "provide at least one of ttl_ms, idle_timeout_ms, touch".into(),
+                ));
+            }
+            Ok(RouterCall {
+                method: Method::PATCH,
+                path: format!("/v1/sandboxes/{id}"),
+                body: Some(Value::Object(body)),
+            })
+        }
         "sandbox_destroy" => {
             only_keys(args, &["sandbox_id", "force"])?;
             let id = sandbox_id(args)?;
@@ -598,6 +649,11 @@ mod tests {
                 json!({ "sandbox_id": "sbx-a", "out_dir": "out" }),
             ),
             ("sandbox_stop", json!({ "sandbox_id": "sbx-a" })),
+            ("sandbox_start", json!({ "sandbox_id": "sbx-a" })),
+            (
+                "sandbox_extend",
+                json!({ "sandbox_id": "sbx-a", "idle_timeout_ms": null }),
+            ),
             ("sandbox_destroy", json!({ "sandbox_id": "sbx-a" })),
             ("snapshot_create", json!({ "sandbox_id": "sbx-a" })),
             ("snapshot_list", json!({})),

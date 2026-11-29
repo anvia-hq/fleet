@@ -941,6 +941,9 @@ impl VmDriver for ShimVmDriver {
                             )
                         })?;
                     cmd.arg("--rootfs").arg(&rootfs_img);
+                    if let Some(disk) = &launch.persistent_disk_path {
+                        cmd.arg("--persistent-rootfs").arg(disk);
+                    }
                 }
             } else {
                 let kernel = self.config.firecracker_kernel.as_ref().ok_or_else(|| {

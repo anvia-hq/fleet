@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use fleet_core::{CoreError, SandboxRecord, SandboxState, Snapshot, SnapshotStore, VmHandle};
+use fleet_core::{
+    CoreError, SandboxRecord, SandboxState, Snapshot, SnapshotStore, StoredRuntimeConfig, VmHandle,
+};
 use fleet_proto::{OwnerId, SandboxId, SnapshotId};
 use tokio::sync::RwLock;
 
@@ -11,6 +13,19 @@ pub struct StoredSandbox {
     pub default_exec_timeout_ms: u64,
     pub state_updated_at_ms: u64,
     pub handle: Option<VmHandle>,
+    /// Non-secret settings kept so a stopped sandbox can be started again.
+    pub config: Option<StoredRuntimeConfig>,
+}
+
+/// Lease changes applied atomically by `SandboxStore::update_lease`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaseChange {
+    /// New TTL measured from `now_ms`: the deadline becomes `now_ms + ttl_from_now_ms`.
+    pub ttl_from_now_ms: Option<u64>,
+    /// `Some(Some(ms))` sets the idle timeout, `Some(None)` disables idle reaping.
+    pub idle_timeout_ms: Option<Option<u64>>,
+    /// Marks the sandbox active at `now_ms` (only effective while `Running`).
+    pub touch: bool,
 }
 
 /// Persistence seam for sandbox state.
@@ -26,6 +41,15 @@ pub trait SandboxStore: Send + Sync {
     /// Updates `last_active_at_ms` strictly if the sandbox is currently `Running`.
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError>;
 
+    /// Atomically applies `change` to a sandbox in a live state (`Starting`, `Running`, or
+    /// `Stopped`); returns `None` when the sandbox is missing or not in one of those states.
+    async fn update_lease(
+        &self,
+        id: &SandboxId,
+        change: LeaseChange,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError>;
+
     /// Atomically transitions the sandbox from `expected` to `next`, recording `state_updated_at_ms`.
     async fn transition_if_state(
         &self,
@@ -39,6 +63,30 @@ pub trait SandboxStore: Send + Sync {
     async fn list(&self, owner: Option<&OwnerId>) -> Result<Vec<StoredSandbox>, CoreError>;
 
     async fn remove(&self, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError>;
+}
+
+/// States in which a lease may be edited.
+#[must_use]
+pub const fn lease_editable(state: SandboxState) -> bool {
+    matches!(
+        state,
+        SandboxState::Starting | SandboxState::Running | SandboxState::Stopped
+    )
+}
+
+/// Shared lease arithmetic so every store applies a `LeaseChange` identically.
+pub fn apply_lease_change(record: &mut SandboxRecord, change: LeaseChange, now_ms: u64) {
+    if let Some(ttl) = change.ttl_from_now_ms {
+        record.ttl_ms = now_ms
+            .saturating_sub(record.created_at_ms)
+            .saturating_add(ttl);
+    }
+    if let Some(idle) = change.idle_timeout_ms {
+        record.idle_timeout_ms = idle;
+    }
+    if change.touch && record.state == SandboxState::Running {
+        record.last_active_at_ms = record.last_active_at_ms.max(now_ms);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +137,23 @@ impl SandboxStore for InMemorySandboxStore {
         }
         entry.record.last_active_at_ms = entry.record.last_active_at_ms.max(now_ms);
         Ok(true)
+    }
+
+    async fn update_lease(
+        &self,
+        id: &SandboxId,
+        change: LeaseChange,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError> {
+        let mut guard = self.entries.write().await;
+        let Some(entry) = guard.get_mut(id) else {
+            return Ok(None);
+        };
+        if !lease_editable(entry.record.state) {
+            return Ok(None);
+        }
+        apply_lease_change(&mut entry.record, change, now_ms);
+        Ok(Some(entry.clone()))
     }
 
     async fn transition_if_state(

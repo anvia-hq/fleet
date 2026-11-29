@@ -1139,3 +1139,122 @@ async fn unrestricted_egress_needs_the_operator_flag_and_never_mixes_with_secret
     assert!(!body.contains(RAW_SECRET));
     Ok(())
 }
+
+#[tokio::test]
+async fn stopped_sandboxes_restart_and_leases_can_be_extended_over_http()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, owner: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some(owner), body).await }
+    };
+
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes",
+        "alice",
+        Some(json!({ "id": "lease-1", "ttl_ms": 60000, "idle_timeout_ms": 30000 })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Heartbeat plus TTL extension, then disable idle reaping with an explicit null.
+    let (status, _, body) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "alice",
+        Some(json!({ "ttl_ms": 3600000, "touch": true })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec: Value = serde_json::from_str(&body)?;
+    assert!(rec["ttl_ms"].as_u64().unwrap_or(0) >= 3_600_000);
+    assert_eq!(rec["idle_timeout_ms"], 30000);
+
+    let (status, _, body) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "alice",
+        Some(json!({ "idle_timeout_ms": null })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec: Value = serde_json::from_str(&body)?;
+    assert!(rec["idle_timeout_ms"].is_null());
+
+    // Empty, zero, unknown-field, and cross-owner updates are rejected.
+    for bad in [json!({}), json!({ "ttl_ms": 0 }), json!({ "nope": 1 })] {
+        let (status, _, body) =
+            call(Method::PATCH, "/v1/sandboxes/lease-1", "alice", Some(bad)).await?;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{status} {body}"
+        );
+    }
+    let (status, _, _) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "mallory",
+        Some(json!({ "touch": true })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Stop, then start again: the sandbox is back to running; starting twice is a no-op.
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/stop", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) =
+        call(Method::POST, "/v1/sandboxes/lease-1/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body)?["state"], "running");
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/start", "mallory", None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/nope/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandboxes_created_with_secrets_cannot_be_restarted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({
+            "id": "secret-restart",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/secret-restart/stop",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/secret-restart/start",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("secret bindings"));
+    assert!(!body.contains(RAW_SECRET));
+    Ok(())
+}

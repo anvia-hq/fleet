@@ -9,8 +9,8 @@ pub use error::CoreError;
 pub use model::{
     BackendAbiVersion, DiffEntry, DiffKind, DiskSnapshotRef, ExecOutcome, ForkOptions,
     ImageSummary, MemoryRestoreSpec, MemorySnapshotRef, NetworkAttachment, SandboxConfig,
-    SandboxRecord, SandboxSource, Snapshot, SnapshotDiskOutcome, SnapshotOptions, VmCapabilities,
-    VmHandle, VmLaunchSpec, WorkspaceDiff,
+    SandboxRecord, SandboxSource, Snapshot, SnapshotDiskOutcome, SnapshotOptions,
+    StoredRuntimeConfig, VmCapabilities, VmHandle, VmLaunchSpec, WorkspaceDiff,
 };
 pub use net::{IpCidr, OperatorNetPolicy, is_blocked_ip, is_valid_host_pattern, normalize_host};
 pub use policy::{EgressPolicy, ResourceLimits, SecretBinding, WorkspaceMountMode};

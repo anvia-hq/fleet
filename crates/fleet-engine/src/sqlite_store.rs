@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use fleet_core::{
     BackendAbiVersion, CoreError, DiskSnapshotRef, MemorySnapshotRef, SandboxRecord, SandboxSource,
-    SandboxState, Snapshot, SnapshotStore, VmHandle, WorkspaceMountMode,
+    SandboxState, Snapshot, SnapshotStore, StoredRuntimeConfig, VmHandle, WorkspaceMountMode,
 };
 use fleet_proto::{OwnerId, SandboxId, SnapshotId, WorkspaceId};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 
-use crate::store::{SandboxStore, StoredSandbox};
+use crate::store::{LeaseChange, SandboxStore, StoredSandbox, apply_lease_change, lease_editable};
 
 /// Frozen v1 schema as originally shipped in Phase 2 (never mutated in place).
 const SCHEMA_V1: &str = r#"
@@ -78,6 +78,12 @@ UPDATE sandboxes SET state_updated_at_ms = last_active_at_ms WHERE state_updated
 CREATE INDEX IF NOT EXISTS idx_sandboxes_parent_snapshot ON sandboxes(parent_snapshot);
 CREATE INDEX IF NOT EXISTS idx_snapshots_owner ON snapshots(owner_id);
 CREATE INDEX IF NOT EXISTS idx_snapshots_parent ON snapshots(parent_id);
+"#;
+
+/// Forward-only v3 migration persisting non-secret runtime config so stopped sandboxes can be
+/// started again. `idle_timeout_ms = 0` now means "idle reaping disabled".
+const SCHEMA_V3: &str = r#"
+ALTER TABLE sandboxes ADD COLUMN config_json TEXT;
 "#;
 
 /// SQLite WAL-backed `SandboxStore` + `SnapshotStore` supporting concurrent CLI invocations
@@ -239,6 +245,17 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), CoreError> {
         .map_err(|err| CoreError::Storage(format!("failed recording schema v2: {err}")))?;
     }
 
+    if current_version < 3 {
+        tx.execute_batch(SCHEMA_V3).map_err(|err| {
+            CoreError::Storage(format!("failed applying SQLite schema v3: {err}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (3, ?1)",
+            params![now_ms],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed recording schema v3: {err}")))?;
+    }
+
     tx.commit()
         .map_err(|err| CoreError::Storage(format!("failed committing migration tx: {err}")))?;
 
@@ -303,6 +320,15 @@ fn i64_to_u64(value: i64, field: &'static str) -> Result<u64, CoreError> {
         .map_err(|_| CoreError::Storage(format!("negative SQLite value in '{field}'")))
 }
 
+fn config_to_json(config: Option<&StoredRuntimeConfig>) -> Result<Option<String>, CoreError> {
+    config
+        .map(|cfg| {
+            serde_json::to_string(cfg)
+                .map_err(|e| CoreError::Storage(format!("serialize runtime config failed: {e}")))
+        })
+        .transpose()
+}
+
 fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
     let raw_id: String = row
         .get(0)
@@ -361,6 +387,9 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
     let idle_i64: i64 = row
         .get(18)
         .map_err(|e| CoreError::Storage(format!("column idle_timeout_ms: {e}")))?;
+    let config_raw: Option<String> = row
+        .get(19)
+        .map_err(|e| CoreError::Storage(format!("column config_json: {e}")))?;
 
     let id = SandboxId::new(raw_id)?;
     let workspace_id = WorkspaceId::new(raw_ws)?;
@@ -410,11 +439,20 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
             created_at_ms: i64_to_u64(created_i64, "created_at_ms")?,
             last_active_at_ms: i64_to_u64(active_i64, "last_active_at_ms")?,
             ttl_ms: i64_to_u64(ttl_i64, "ttl_ms")?,
-            idle_timeout_ms: i64_to_u64(idle_i64, "idle_timeout_ms")?,
+            idle_timeout_ms: match i64_to_u64(idle_i64, "idle_timeout_ms")? {
+                0 => None,
+                ms => Some(ms),
+            },
         },
         default_exec_timeout_ms: i64_to_u64(default_exec_timeout_i64, "default_exec_timeout_ms")?,
         state_updated_at_ms: i64_to_u64(state_updated_i64, "state_updated_at_ms")?,
         handle,
+        config: config_raw
+            .map(|raw| {
+                serde_json::from_str::<StoredRuntimeConfig>(&raw)
+                    .map_err(|e| CoreError::Storage(format!("corrupt config_json: {e}")))
+            })
+            .transpose()?,
     })
 }
 
@@ -499,7 +537,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> Result<Snapshot, CoreError> {
 const SELECT_COLUMNS: &str = "id, workspace_id, owner_id, source_json, state, driver, \
     shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount, workspace_fork_path, \
     parent_snapshot, default_exec_timeout_ms, state_updated_at_ms, created_at_ms, \
-    last_active_at_ms, ttl_ms, idle_timeout_ms";
+    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json";
 
 const SNAPSHOT_COLUMNS: &str = "id, workspace_id, owner_id, parent_id, disk_digest, \
     disk_size_bytes, workspace_digest, workspace_size_bytes, memory_digest, memory_size_bytes, \
@@ -545,14 +583,15 @@ impl SandboxStore for SqliteSandboxStore {
         self.with_conn(move |conn| {
             let source_json = serde_json::to_string(&entry.record.source)
                 .map_err(|e| CoreError::Storage(format!("serialize source failed: {e}")))?;
+            let config_json = config_to_json(entry.config.as_ref())?;
             let res = conn.execute(
                 "INSERT INTO sandboxes (
                     id, workspace_id, owner_id, source_json, state, driver,
                     shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount,
                     workspace_fork_path, parent_snapshot,
                     default_exec_timeout_ms, state_updated_at_ms, created_at_ms,
-                    last_active_at_ms, ttl_ms, idle_timeout_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     entry.record.id.as_str(),
                     entry.record.workspace_id.as_str(),
@@ -572,7 +611,8 @@ impl SandboxStore for SqliteSandboxStore {
                     u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
                     u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
                     u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
-                    u64_to_i64(entry.record.idle_timeout_ms, "idle_timeout_ms")?,
+                    u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
+                    config_json,
                 ],
             );
             match res {
@@ -597,6 +637,7 @@ impl SandboxStore for SqliteSandboxStore {
         self.with_conn(move |conn| {
             let source_json = serde_json::to_string(&entry.record.source)
                 .map_err(|e| CoreError::Storage(format!("serialize source failed: {e}")))?;
+            let config_json = config_to_json(entry.config.as_ref())?;
             let changed = conn
                 .execute(
                     "UPDATE sandboxes SET
@@ -617,7 +658,8 @@ impl SandboxStore for SqliteSandboxStore {
                         created_at_ms = ?16,
                         last_active_at_ms = ?17,
                         ttl_ms = ?18,
-                        idle_timeout_ms = ?19
+                        idle_timeout_ms = ?19,
+                        config_json = ?20
                      WHERE id = ?1",
                     params![
                         entry.record.id.as_str(),
@@ -642,7 +684,8 @@ impl SandboxStore for SqliteSandboxStore {
                         u64_to_i64(entry.record.created_at_ms, "created_at_ms")?,
                         u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
                         u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
-                        u64_to_i64(entry.record.idle_timeout_ms, "idle_timeout_ms")?,
+                        u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
+                        config_json,
                     ],
                 )
                 .map_err(|err| CoreError::Storage(format!("update sandbox failed: {err}")))?;
@@ -667,6 +710,43 @@ impl SandboxStore for SqliteSandboxStore {
                 )
                 .map_err(|err| CoreError::Storage(format!("touch_last_active failed: {err}")))?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    async fn update_lease(
+        &self,
+        id: &SandboxId,
+        change: LeaseChange,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError> {
+        let id = id.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
+            let Some(mut entry) = fetch_one(&tx, &id)? else {
+                return Ok(None);
+            };
+            if !lease_editable(entry.record.state) {
+                return Ok(None);
+            }
+            apply_lease_change(&mut entry.record, change, now_ms);
+            tx.execute(
+                "UPDATE sandboxes
+                 SET ttl_ms = ?1, idle_timeout_ms = ?2, last_active_at_ms = ?3
+                 WHERE id = ?4",
+                params![
+                    u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
+                    u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
+                    u64_to_i64(entry.record.last_active_at_ms, "last_active_at_ms")?,
+                    id.as_str(),
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("update lease failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| CoreError::Storage(format!("commit lease update failed: {e}")))?;
+            Ok(Some(entry))
         })
         .await
     }
@@ -973,7 +1053,7 @@ mod tests {
                 created_at_ms: 1_000,
                 last_active_at_ms: 1_000,
                 ttl_ms: 60_000,
-                idle_timeout_ms: 30_000,
+                idle_timeout_ms: Some(30_000),
             },
             default_exec_timeout_ms: 15_000,
             state_updated_at_ms: 1_000,
@@ -983,6 +1063,7 @@ mod tests {
                 pid: Some(4242),
                 control_socket: Some("/tmp/fleet-test/s.sock".into()),
             }),
+            config: None,
         })
     }
 

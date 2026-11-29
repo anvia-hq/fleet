@@ -180,6 +180,11 @@ pub trait StorageDriver: Send + Sync {
     ) -> Result<Vec<FsEntry>, CoreError>;
 
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError>;
+
+    /// Path of the sandbox's writable block-device image that outlives `stop` (removed only by
+    /// `cleanup_sandbox`). A restored Tier 3 disk wins over a fresh image. The file may not exist
+    /// yet: the VMM seeds it from its base image on first boot.
+    fn persistent_disk_path(&self, sandbox_id: &SandboxId) -> String;
 }
 
 /// Persistence port for immutable snapshot metadata and parent-child lineage.

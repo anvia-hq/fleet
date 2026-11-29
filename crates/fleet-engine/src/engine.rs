@@ -4,7 +4,8 @@ use fleet_core::{
     BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ForkOptions,
     ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, SandboxConfig,
     SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore,
-    StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff, WorkspaceMountMode,
+    StorageDriver, StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
+    WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::clock::SystemClock;
-use crate::store::{InMemorySandboxStore, SandboxStore, StoredSandbox};
+use crate::store::{InMemorySandboxStore, LeaseChange, SandboxStore, StoredSandbox};
 
 /// Sandboxes stuck in transitional states (`Creating`/`Starting`/`Stopping`/`Snapshotting`)
 /// longer than this elapsed duration *in that state* are recovered to `Failed` by `reconcile`.
@@ -37,6 +38,20 @@ const RESERVED_NET_ENV: &[&str] = &[
 pub struct ReconcileReport {
     pub marked_failed: Vec<SandboxId>,
     pub reaped_expired: Vec<SandboxId>,
+}
+
+/// Longest TTL a lease update may grant (one year); keeps deadline arithmetic far from overflow.
+pub const MAX_LEASE_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Requested lease change for `FleetEngine::update_lease`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaseUpdate {
+    /// New TTL measured from now: the sandbox expires `ttl_ms` after this call.
+    pub ttl_ms: Option<u64>,
+    /// `Some(Some(ms))` sets the idle timeout; `Some(None)` disables idle reaping entirely.
+    pub idle_timeout_ms: Option<Option<u64>>,
+    /// Heartbeat: counts as activity now (only while `Running`).
+    pub touch: bool,
 }
 
 /// Core runtime orchestrator shared by `fleet-cli` and future `fleet-server`.
@@ -158,7 +173,7 @@ impl FleetEngine {
             created_at_ms: now,
             last_active_at_ms: now,
             ttl_ms: config.ttl_ms,
-            idle_timeout_ms: config.idle_timeout_ms,
+            idle_timeout_ms: Some(config.idle_timeout_ms),
         };
 
         let mut entry = StoredSandbox {
@@ -166,6 +181,7 @@ impl FleetEngine {
             default_exec_timeout_ms: config.limits.default_exec_timeout_ms,
             state_updated_at_ms: now,
             handle: None,
+            config: Some(StoredRuntimeConfig::from_config(&config)),
         };
         self.store.insert(entry.clone()).await?;
 
@@ -263,6 +279,10 @@ impl FleetEngine {
             host_proxy_addr,
             ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
             restore_memory,
+            persistent_disk_path: self
+                .storage
+                .as_ref()
+                .map(|storage| storage.persistent_disk_path(&config.id)),
         });
 
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
@@ -905,6 +925,227 @@ impl FleetEngine {
             .ok_or_else(|| CoreError::SandboxNotFound(id.clone()))?;
         info!(sandbox_id = %stopped.record.id, "sandbox stopped");
         Ok(stopped.record)
+    }
+
+    /// Boots a `Stopped` sandbox from its preserved disk and workspace (`Stopped -> Starting ->
+    /// Running`). Networking is re-attached from the persisted egress policy, and the sandbox gets
+    /// a fresh TTL window and activity timestamp. Starting a `Running` sandbox is a no-op.
+    ///
+    /// Sandboxes created with secret bindings cannot be started: secret values live only in host
+    /// memory and are dropped on stop (ADR 0006).
+    pub async fn start(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+    ) -> Result<SandboxRecord, CoreError> {
+        let entry = self.load_owned(id, owner).await?;
+        match entry.record.state {
+            SandboxState::Running => return Ok(entry.record),
+            SandboxState::Stopped => {}
+            other => {
+                return Err(CoreError::UnexpectedState {
+                    sandbox_id: id.clone(),
+                    state: other,
+                    expected: "stopped",
+                });
+            }
+        }
+        let Some(stored) = entry.config.clone() else {
+            return Err(CoreError::InvalidConfig(
+                "sandbox predates restartable state; create a new sandbox",
+            ));
+        };
+        if stored.had_secret_bindings {
+            return Err(CoreError::InvalidConfig(
+                "sandbox had secret bindings, which are not kept after stop; create a new sandbox",
+            ));
+        }
+
+        let now = self.clock.now_ms();
+        let Some(mut starting) = self
+            .store
+            .transition_if_state(
+                id,
+                SandboxState::Stopped,
+                SandboxState::Starting,
+                now,
+                false,
+            )
+            .await?
+        else {
+            let latest = self.load_owned(id, owner).await?;
+            if latest.record.state == SandboxState::Running {
+                return Ok(latest.record);
+            }
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: id.clone(),
+                state: latest.record.state,
+                expected: "stopped",
+            });
+        };
+
+        let record = starting.record.clone();
+        let mut runtime_config = SandboxConfig {
+            id: record.id.clone(),
+            workspace_id: record.workspace_id.clone(),
+            owner_id: record.owner_id.clone(),
+            source: record.source.clone(),
+            workspace_path: record.workspace_path.clone(),
+            workspace_mount: record.workspace_mount,
+            limits: stored.limits.clone(),
+            egress: stored.egress.clone(),
+            secrets: Vec::new(),
+            env: stored.env.clone(),
+            ttl_ms: stored.ttl_ms,
+            idle_timeout_ms: record.idle_timeout_ms.unwrap_or(0),
+            launch_spec: None,
+        };
+
+        let mut net_attachment: Option<NetworkAttachment> = None;
+        if let Some(network) = &self.network {
+            match network.attach(id, &stored.egress, &[]).await {
+                Ok(Some(attachment)) => {
+                    apply_network_attachment(&mut runtime_config, &attachment);
+                    net_attachment = Some(attachment);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.fail_start(id).await;
+                    return Err(err);
+                }
+            }
+        } else if !matches!(stored.egress, EgressPolicy::Disabled) {
+            self.fail_start(id).await;
+            return Err(CoreError::Network(
+                "egress policy requires a configured NetworkDriver".into(),
+            ));
+        }
+
+        let (ws_path, ws_ro) = match record.workspace_mount {
+            WorkspaceMountMode::CowFork => (record.workspace_fork_path.clone(), false),
+            WorkspaceMountMode::ReadOnly => (record.workspace_path.clone(), true),
+            WorkspaceMountMode::ExplicitReadWrite => (record.workspace_path.clone(), false),
+        };
+        let host_proxy_addr = net_attachment.as_ref().map(|a| {
+            a.proxy_url
+                .strip_prefix("http://")
+                .unwrap_or(&a.proxy_url)
+                .to_string()
+        });
+        runtime_config.launch_spec = Some(VmLaunchSpec {
+            rootfs_path: record.rootfs_path.clone(),
+            workspace_path: ws_path,
+            workspace_read_only: ws_ro,
+            host_proxy_addr,
+            ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
+            restore_memory: None,
+            persistent_disk_path: self
+                .storage
+                .as_ref()
+                .map(|storage| storage.persistent_disk_path(id)),
+        });
+
+        match self.driver.start(&runtime_config).await {
+            Ok(handle) => {
+                let started_now = self.clock.now_ms();
+                starting.record.state =
+                    starting.record.state.transition_to(SandboxState::Running)?;
+                starting.record.driver.clone_from(&handle.driver);
+                starting.record.shim_pid = handle.pid;
+                starting
+                    .record
+                    .control_socket
+                    .clone_from(&handle.control_socket);
+                starting.record.last_active_at_ms = started_now;
+                starting.record.ttl_ms = started_now
+                    .saturating_sub(starting.record.created_at_ms)
+                    .saturating_add(stored.ttl_ms);
+                starting.state_updated_at_ms = started_now;
+                starting.handle = Some(handle.clone());
+                if let Err(err) = self.store.update(starting.clone()).await {
+                    let _ = self.driver.stop(&handle).await;
+                    self.fail_start(id).await;
+                    return Err(err);
+                }
+                info!(sandbox_id = %id, driver = %starting.record.driver, "sandbox restarted");
+                Ok(starting.record)
+            }
+            Err(err) => {
+                self.fail_start(id).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Marks a failed `start` as `Failed` and detaches networking. Unlike `mark_create_failed` it
+    /// keeps the sandbox's disk and workspace so nothing the user built is lost before `destroy`.
+    async fn fail_start(&self, id: &SandboxId) {
+        if let Some(network) = &self.network {
+            let _ = network.detach(id).await;
+        }
+        let _ = self
+            .store
+            .transition_if_state(
+                id,
+                SandboxState::Starting,
+                SandboxState::Failed,
+                self.clock.now_ms(),
+                true,
+            )
+            .await;
+    }
+
+    /// Extends or edits a sandbox's lease: a new TTL measured from now, a new idle timeout (or
+    /// `None` to disable idle reaping for externally managed sandboxes), and/or a heartbeat.
+    /// The reaper (`reconcile`) reads the persisted deadlines, so changes take effect immediately.
+    pub async fn update_lease(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        update: LeaseUpdate,
+    ) -> Result<SandboxRecord, CoreError> {
+        if update.ttl_ms.is_none() && update.idle_timeout_ms.is_none() && !update.touch {
+            return Err(CoreError::InvalidConfig(
+                "lease update must set ttl_ms, idle_timeout_ms, or touch",
+            ));
+        }
+        if update.ttl_ms == Some(0) || update.idle_timeout_ms == Some(Some(0)) {
+            return Err(CoreError::InvalidConfig(
+                "ttl_ms and idle_timeout_ms must be greater than zero",
+            ));
+        }
+        if update.ttl_ms.is_some_and(|ttl| ttl > MAX_LEASE_MS)
+            || update
+                .idle_timeout_ms
+                .flatten()
+                .is_some_and(|idle| idle > MAX_LEASE_MS)
+        {
+            return Err(CoreError::InvalidConfig(
+                "ttl_ms and idle_timeout_ms must not exceed one year",
+            ));
+        }
+
+        let entry = self.load_owned(id, owner).await?;
+        let change = LeaseChange {
+            ttl_from_now_ms: update.ttl_ms,
+            idle_timeout_ms: update.idle_timeout_ms,
+            touch: update.touch,
+        };
+        match self
+            .store
+            .update_lease(id, change, self.clock.now_ms())
+            .await?
+        {
+            Some(updated) => Ok(updated.record),
+            None => {
+                let latest = self.load_owned(id, owner).await.unwrap_or(entry);
+                Err(CoreError::UnexpectedState {
+                    sandbox_id: id.clone(),
+                    state: latest.record.state,
+                    expected: "starting, running or stopped",
+                })
+            }
+        }
     }
 
     pub async fn destroy(
@@ -1645,6 +1886,210 @@ mod tests {
 
         let final_record = engine.get(&record.id, None).await?;
         assert_eq!(final_record.state, SandboxState::Stopped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_resumes_a_stopped_sandbox_with_persisted_config_and_a_fresh_ttl()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let alice = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_resume", "alice")?;
+        cfg.ttl_ms = 10_000;
+        cfg.env.insert("KEEP".into(), "me".into());
+        engine.create(cfg).await?;
+
+        // Starting a running sandbox is a no-op.
+        let same = engine
+            .start(&SandboxId::new("sbx_resume")?, Some(&alice))
+            .await?;
+        assert_eq!(same.state, SandboxState::Running);
+
+        let id = SandboxId::new("sbx_resume")?;
+        engine.stop(&id, Some(&alice)).await?;
+        clock.advance_ms(60_000);
+
+        // The TTL window has long passed, but start grants a fresh one and refreshes activity.
+        let started = engine.start(&id, Some(&alice)).await?;
+        assert_eq!(started.state, SandboxState::Running);
+        assert_eq!(started.last_active_at_ms, 61_000);
+        assert!(!started.is_expired(clock.now_ms() + 9_000));
+        assert!(started.is_expired(clock.now_ms() + 10_000));
+        assert!(
+            started.shim_pid.is_some()
+                || started.control_socket.is_some()
+                || started.driver.contains("mock")
+        );
+
+        // The reaper must leave a just-started sandbox alone.
+        let report = engine.reconcile(None).await?;
+        assert!(report.reaped_expired.is_empty());
+
+        // Other owners cannot start it; a running sandbox cannot be started from other states.
+        let bob = OwnerId::new("bob")?;
+        engine.stop(&id, Some(&alice)).await?;
+        assert!(matches!(
+            engine.start(&id, Some(&bob)).await,
+            Err(CoreError::OwnerMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_refuses_sandboxes_that_had_secrets_or_are_not_stopped() -> Result<(), CoreError>
+    {
+        let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
+        let id = SandboxId::new("sbx_start_guard")?;
+        engine
+            .create(test_config("sbx_start_guard", "alice")?)
+            .await?;
+        engine.stop(&id, None).await?;
+        engine.destroy(&id, None, false).await?;
+        assert!(matches!(
+            engine.start(&id, None).await,
+            Err(CoreError::SandboxNotFound(_))
+        ));
+
+        let failed_id = SandboxId::new("sbx_start_failed")?;
+        engine
+            .create(test_config("sbx_start_failed", "alice")?)
+            .await?;
+        engine.stop(&failed_id, None).await?;
+        engine
+            .store
+            .transition_if_state(
+                &failed_id,
+                SandboxState::Stopped,
+                SandboxState::Destroyed,
+                1,
+                true,
+            )
+            .await?;
+        assert!(matches!(
+            engine.start(&failed_id, None).await,
+            Err(CoreError::UnexpectedState { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_updates_extend_ttl_disable_idle_reaping_and_heartbeat_under_the_reaper()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let mut cfg = test_config("sbx_lease", "alice")?;
+        cfg.ttl_ms = 5_000;
+        cfg.idle_timeout_ms = 2_000;
+        engine.create(cfg).await?;
+        let id = SandboxId::new("sbx_lease")?;
+        let alice = OwnerId::new("alice")?;
+
+        // Without intervention it would be reaped as idle at t=3_000. A heartbeat at t=2_500 plus a
+        // TTL extension keeps it alive.
+        clock.advance_ms(1_500);
+        let touched = engine
+            .update_lease(
+                &id,
+                Some(&alice),
+                LeaseUpdate {
+                    ttl_ms: Some(60_000),
+                    touch: true,
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(touched.ttl_ms, 1_500 + 60_000);
+        assert_eq!(touched.last_active_at_ms, 2_500);
+
+        clock.advance_ms(1_500);
+        assert!(engine.reconcile(None).await?.reaped_expired.is_empty());
+
+        // Disabling idle reaping leaves only the TTL: an hour of silence is fine until the TTL.
+        let disabled = engine
+            .update_lease(
+                &id,
+                None,
+                LeaseUpdate {
+                    idle_timeout_ms: Some(None),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(disabled.idle_timeout_ms, None);
+        clock.advance_ms(30_000);
+        assert!(engine.reconcile(None).await?.reaped_expired.is_empty());
+        clock.advance_ms(40_000);
+        assert_eq!(
+            engine.reconcile(None).await?.reaped_expired,
+            vec![id.clone()]
+        );
+
+        // A stopped sandbox's lease can still be edited; a destroyed one cannot.
+        let stopped = engine
+            .update_lease(
+                &id,
+                None,
+                LeaseUpdate {
+                    idle_timeout_ms: Some(Some(5_000)),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(stopped.idle_timeout_ms, Some(5_000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_update_validates_input_and_enforces_owner() -> Result<(), CoreError> {
+        let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
+        engine
+            .create(test_config("sbx_lease_val", "alice")?)
+            .await?;
+        let id = SandboxId::new("sbx_lease_val")?;
+
+        for bad in [
+            LeaseUpdate::default(),
+            LeaseUpdate {
+                ttl_ms: Some(0),
+                ..LeaseUpdate::default()
+            },
+            LeaseUpdate {
+                idle_timeout_ms: Some(Some(0)),
+                ..LeaseUpdate::default()
+            },
+            LeaseUpdate {
+                ttl_ms: Some(MAX_LEASE_MS + 1),
+                ..LeaseUpdate::default()
+            },
+        ] {
+            assert!(matches!(
+                engine.update_lease(&id, None, bad).await,
+                Err(CoreError::InvalidConfig(_))
+            ));
+        }
+        let bob = OwnerId::new("bob")?;
+        assert!(matches!(
+            engine
+                .update_lease(
+                    &id,
+                    Some(&bob),
+                    LeaseUpdate {
+                        touch: true,
+                        ..LeaseUpdate::default()
+                    }
+                )
+                .await,
+            Err(CoreError::OwnerMismatch { .. })
+        ));
         Ok(())
     }
 

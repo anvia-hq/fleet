@@ -271,6 +271,29 @@ fn openapi_paths() -> Value {
                     "404": { "description": "Sandbox not found", "content": err }
                 }
             },
+            "patch": {
+                "tags": ["Sandboxes"],
+                "summary": "Extend or edit a sandbox lease (TTL, idle timeout, heartbeat)",
+                "parameters": [
+                    { "$ref": "#/components/parameters/SandboxIdPath" },
+                    { "$ref": "#/components/parameters/XFleetOwner" }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LeaseUpdateBody" } } }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Updated sandbox record",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SandboxRecord" } } }
+                    },
+                    "400": { "description": "Empty or invalid lease update, or missing X-Fleet-Owner header", "content": err },
+                    "401": { "description": "Unauthorized", "content": err },
+                    "403": { "description": "Owned by another user", "content": err },
+                    "404": { "description": "Sandbox not found", "content": err },
+                    "409": { "description": "Sandbox is not starting, running, or stopped", "content": err }
+                }
+            },
             "delete": {
                 "tags": ["Sandboxes"],
                 "summary": "Destroy a sandbox and reclaim its storage",
@@ -316,6 +339,28 @@ fn openapi_paths() -> Value {
                     "403": { "description": "Owned by another user", "content": err },
                     "404": { "description": "Sandbox not found", "content": err },
                     "409": { "description": "Invalid state transition", "content": err }
+                }
+            }
+        },
+        "/v1/sandboxes/{id}/start": {
+            "post": {
+                "tags": ["Sandboxes"],
+                "summary": "Start a stopped sandbox from its preserved disk and workspace",
+                "description": "Re-attaches the persisted egress policy and grants a fresh TTL window. Starting a running sandbox is a no-op. Sandboxes created with secret bindings cannot be restarted.",
+                "parameters": [
+                    { "$ref": "#/components/parameters/SandboxIdPath" },
+                    { "$ref": "#/components/parameters/XFleetOwner" }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Sandbox running",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SandboxRecord" } } }
+                    },
+                    "400": { "description": "Missing owner header, or the sandbox cannot be restarted (secret bindings)", "content": err },
+                    "401": { "description": "Unauthorized", "content": err },
+                    "403": { "description": "Owned by another user", "content": err },
+                    "404": { "description": "Sandbox not found", "content": err },
+                    "409": { "description": "Sandbox is not stopped", "content": err }
                 }
             }
         },
@@ -858,8 +903,18 @@ fn openapi_sandbox_schemas() -> Value {
                 "parent_snapshot": { "type": "string" },
                 "created_at_ms": { "type": "integer", "minimum": 0 },
                 "last_active_at_ms": { "type": "integer", "minimum": 0 },
-                "ttl_ms": { "type": "integer", "minimum": 1 },
-                "idle_timeout_ms": { "type": "integer", "minimum": 1 }
+                "ttl_ms": { "type": "integer", "minimum": 1, "description": "Lifetime from creation; a lease update moves the deadline to now + the requested ttl_ms." },
+                "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "null means idle reaping is disabled." }
+            }
+        },
+        "LeaseUpdateBody": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "At least one field is required.",
+            "properties": {
+                "ttl_ms": { "type": "integer", "minimum": 1, "description": "New TTL measured from now (max one year)." },
+                "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "New idle timeout, or null to disable idle reaping." },
+                "touch": { "type": "boolean", "description": "Heartbeat: record activity now (Running sandboxes only)." }
             }
         },
         "ExecBody": {

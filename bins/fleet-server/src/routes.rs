@@ -50,7 +50,12 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     let v1 = Router::new()
         .route("/images/pull", post(pull_image))
         .route("/sandboxes", post(create_sandbox).get(list_sandboxes))
-        .route("/sandboxes/{id}", get(get_sandbox).delete(destroy_sandbox))
+        .route(
+            "/sandboxes/{id}",
+            get(get_sandbox)
+                .patch(update_sandbox_lease)
+                .delete(destroy_sandbox),
+        )
         .route("/sandboxes/{id}/exec", post(exec_sandbox))
         .route("/sandboxes/{id}/exec/stream", post(exec_sandbox_stream))
         .route("/sandboxes/{id}/pty", get(crate::pty_ws::pty_websocket))
@@ -60,6 +65,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/sandboxes/{id}/diff", get(diff_sandbox))
         .route("/sandboxes/{id}/export", post(export_sandbox))
         .route("/sandboxes/{id}/stop", post(stop_sandbox))
+        .route("/sandboxes/{id}/start", post(start_sandbox))
         .route("/sandboxes/{id}/snapshots", post(create_snapshot))
         .route("/snapshots", get(list_snapshots))
         .route("/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
@@ -594,6 +600,57 @@ async fn stop_sandbox(
 ) -> Result<Json<SandboxRecord>, ApiError> {
     let owner = require_owner(&headers)?;
     let record = state.engine.stop(&id, Some(&owner)).await?;
+    Ok(Json(record))
+}
+
+async fn start_sandbox(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<SandboxId>,
+) -> Result<Json<SandboxRecord>, ApiError> {
+    let owner = require_owner(&headers)?;
+    let record = state.engine.start(&id, Some(&owner)).await?;
+    Ok(Json(record))
+}
+
+/// `Option<Option<T>>` that tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateLeaseBody {
+    ttl_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    idle_timeout_ms: Option<Option<u64>>,
+    #[serde(default)]
+    touch: bool,
+}
+
+async fn update_sandbox_lease(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<SandboxId>,
+    Json(body): Json<UpdateLeaseBody>,
+) -> Result<Json<SandboxRecord>, ApiError> {
+    let owner = require_owner(&headers)?;
+    let record = state
+        .engine
+        .update_lease(
+            &id,
+            Some(&owner),
+            fleet_engine::LeaseUpdate {
+                ttl_ms: body.ttl_ms,
+                idle_timeout_ms: body.idle_timeout_ms,
+                touch: body.touch,
+            },
+        )
+        .await?;
     Ok(Json(record))
 }
 

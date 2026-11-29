@@ -706,6 +706,15 @@ impl StorageDriver for LocalStorageDriver {
         .map_err(|err| CoreError::Storage(format!("fs_list task failed: {err}")))?
     }
 
+    fn persistent_disk_path(&self, sandbox_id: &SandboxId) -> String {
+        let dir = self.store.sandbox_dir(sandbox_id);
+        let restored = dir.join("restore_rootfs.ext4");
+        if restored.is_file() {
+            return restored.to_string_lossy().into_owned();
+        }
+        dir.join("rootfs.ext4").to_string_lossy().into_owned()
+    }
+
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError> {
         let dir = self.store.sandbox_dir(sandbox_id);
         tokio::task::spawn_blocking(move || match fs::remove_dir_all(&dir) {
