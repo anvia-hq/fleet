@@ -770,7 +770,7 @@ impl FleetEngine {
         owner: Option<&OwnerId>,
     ) -> Result<(), CoreError> {
         let _ = self.get_snapshot(id, owner).await?;
-        // Remove DB row first (atomically enforces SnapshotInUse + SnapshotHasChildren)
+        // Remove DB row first (atomically enforces SnapshotInUse for memory snapshots a live VM maps)
         // so a rejected deletion never removes on-disk snapshot files.
         let removed = self.snapshots.remove_snapshot(id).await?;
         if removed.is_none() {
@@ -1657,22 +1657,18 @@ mod tests {
             .await?;
         assert_eq!(snap2.parent, Some(snap1_id.clone()));
 
-        // Deleting snap_base fails while active forked sandboxes reference it.
-        assert!(matches!(
-            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
-            Err(CoreError::SnapshotInUse(_))
-        ));
+        // A disk snapshot is an independent copy: deleting it succeeds even while running forks
+        // and a child snapshot reference it, and they only lose the lineage link.
+        engine.delete_snapshot(&snap1_id, Some(&alice)).await?;
+        let orphaned_child = engine.get_snapshot(&snap2_id, Some(&alice)).await?;
+        assert_eq!(orphaned_child.parent, None);
+        let still_running = engine.get(&fork_a.id, Some(&alice)).await?;
+        assert_eq!(still_running.state, SandboxState::Running);
+        assert_eq!(still_running.parent_snapshot, None);
 
-        // Destroy forked sandboxes; deleting snap_base still fails while snap_child exists.
         engine.destroy(&fork_a.id, Some(&alice), true).await?;
         engine.destroy(&fork_b.id, Some(&alice), true).await?;
-        assert!(matches!(
-            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
-            Err(CoreError::SnapshotHasChildren(_))
-        ));
-
         engine.delete_snapshot(&snap2_id, Some(&alice)).await?;
-        engine.delete_snapshot(&snap1_id, Some(&alice)).await?;
         assert!(engine.list_snapshots(Some(&alice)).await?.is_empty());
         Ok(())
     }

@@ -196,7 +196,9 @@ pub trait SnapshotStore: Send + Sync {
 
     async fn list_snapshots(&self, owner: Option<&OwnerId>) -> Result<Vec<Snapshot>, CoreError>;
 
-    /// Removes a snapshot atomically; returns `CoreError::SnapshotHasChildren` if any child references it.
+    /// Removes a snapshot atomically. Disk snapshots are independent copies, so forks and child
+    /// snapshots only lose their lineage link; the one exception is a snapshot with memory state
+    /// that a live VM still maps, which returns `CoreError::SnapshotInUse`.
     async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError>;
 }
 

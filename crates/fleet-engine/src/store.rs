@@ -240,19 +240,29 @@ impl SnapshotStore for InMemorySandboxStore {
     }
 
     async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError> {
-        let entries_guard = self.entries.read().await;
-        let in_use = entries_guard
+        let mut entries_guard = self.entries.write().await;
+        let mut guard = self.snapshots.write().await;
+        let Some(existing) = guard.get(id) else {
+            return Ok(None);
+        };
+        let has_memory = existing.memory.is_some();
+        let referenced_by_live_vm = entries_guard
             .values()
-            .any(|e| e.record.parent_snapshot.as_ref() == Some(id));
-        drop(entries_guard);
-        if in_use {
+            .any(|e| e.record.parent_snapshot.as_ref() == Some(id) && e.record.state.has_live_vm());
+        if has_memory && referenced_by_live_vm {
             return Err(CoreError::SnapshotInUse(id.clone()));
         }
 
-        let mut guard = self.snapshots.write().await;
-        let has_children = guard.values().any(|snap| snap.parent.as_ref() == Some(id));
-        if has_children {
-            return Err(CoreError::SnapshotHasChildren(id.clone()));
+        // Forks and child snapshots hold their own cloned copies, so they only lose the link.
+        for entry in entries_guard.values_mut() {
+            if entry.record.parent_snapshot.as_ref() == Some(id) {
+                entry.record.parent_snapshot = None;
+            }
+        }
+        for snap in guard.values_mut() {
+            if snap.parent.as_ref() == Some(id) {
+                snap.parent = None;
+            }
         }
         Ok(guard.remove(id))
     }

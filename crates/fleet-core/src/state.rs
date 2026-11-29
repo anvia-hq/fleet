@@ -49,6 +49,16 @@ impl SandboxState {
         }
     }
 
+    /// `true` while a VM process exists or is being set up or torn down, so files it maps (such as
+    /// a Tier 3 snapshot's `mem.bin`) must stay on disk.
+    #[must_use]
+    pub const fn has_live_vm(self) -> bool {
+        matches!(
+            self,
+            Self::Creating | Self::Starting | Self::Running | Self::Snapshotting | Self::Stopping
+        )
+    }
+
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Destroyed)

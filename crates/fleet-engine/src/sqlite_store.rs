@@ -977,31 +977,37 @@ impl SnapshotStore for SqliteSandboxStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
             let existing = fetch_one_snapshot(&tx, &id)?;
-            if existing.is_some() {
-                let in_use: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE parent_snapshot = ?1)",
-                        params![id.as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| {
-                        CoreError::Storage(format!("check snapshot sandbox refs failed: {e}"))
-                    })?;
-                if in_use {
-                    return Err(CoreError::SnapshotInUse(id));
+            if let Some(snapshot) = &existing {
+                if snapshot.memory.is_some() {
+                    let mapped_by_live_vm: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sandboxes
+                             WHERE parent_snapshot = ?1
+                               AND state IN ('creating', 'starting', 'running', 'snapshotting', 'stopping'))",
+                            params![id.as_str()],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| {
+                            CoreError::Storage(format!("check snapshot sandbox refs failed: {e}"))
+                        })?;
+                    if mapped_by_live_vm {
+                        return Err(CoreError::SnapshotInUse(id));
+                    }
                 }
 
-                match tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id.as_str()]) {
-                    Ok(_) => {}
-                    Err(rusqlite::Error::SqliteFailure(err, _))
-                        if err.code == ErrorCode::ConstraintViolation =>
-                    {
-                        return Err(CoreError::SnapshotHasChildren(id));
-                    }
-                    Err(err) => {
-                        return Err(CoreError::Storage(format!("delete snapshot failed: {err}")));
-                    }
-                }
+                // Forks and child snapshots own cloned copies; they only lose the lineage link.
+                tx.execute(
+                    "UPDATE sandboxes SET parent_snapshot = NULL WHERE parent_snapshot = ?1",
+                    params![id.as_str()],
+                )
+                .map_err(|e| CoreError::Storage(format!("detach forked sandboxes failed: {e}")))?;
+                tx.execute(
+                    "UPDATE snapshots SET parent_id = NULL WHERE parent_id = ?1",
+                    params![id.as_str()],
+                )
+                .map_err(|e| CoreError::Storage(format!("detach child snapshots failed: {e}")))?;
+                tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id.as_str()])
+                    .map_err(|err| CoreError::Storage(format!("delete snapshot failed: {err}")))?;
             }
             tx.commit()
                 .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
@@ -1210,13 +1216,81 @@ mod tests {
         store.insert_snapshot(parent).await?;
         store.insert_snapshot(child).await?;
 
+        // Deleting the parent detaches the child instead of being refused.
+        assert!(store.remove_snapshot(&parent_id).await?.is_some());
+        let orphan = store
+            .get_snapshot(&child_id)
+            .await?
+            .ok_or_else(|| CoreError::SnapshotNotFound(child_id.clone()))?;
+        assert_eq!(orphan.parent, None);
+        assert!(store.remove_snapshot(&child_id).await?.is_some());
+        assert!(store.remove_snapshot(&child_id).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_snapshots_stay_protected_while_a_live_vm_maps_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = SqliteSandboxStore::open_in_memory()?;
+        let snap_id = SnapshotId::new("snap_mem")?;
+        let snapshot = Snapshot {
+            id: snap_id.clone(),
+            workspace_id: WorkspaceId::new("ws_1")?,
+            owner_id: OwnerId::new("alice")?,
+            parent: None,
+            disk: DiskSnapshotRef {
+                digest: format!("sha256:{}", "a".repeat(64)),
+                size_bytes: 100,
+            },
+            workspace_disk: None,
+            memory: Some(MemorySnapshotRef {
+                digest: format!("sha256:{}", "b".repeat(64)),
+                size_bytes: 4096,
+            }),
+            backend_abi: BackendAbiVersion {
+                driver: "firecracker".into(),
+                abi: "v1".into(),
+            },
+            created_at_ms: 1_000,
+        };
+        store.insert_snapshot(snapshot).await?;
+
+        let mut fork = sample_stored("fork_live", "alice")?;
+        fork.record.parent_snapshot = Some(snap_id.clone());
+        store.insert(fork.clone()).await?;
+
+        // A running fork maps the snapshot's mem.bin, so deletion is refused.
         assert!(matches!(
-            store.remove_snapshot(&parent_id).await,
-            Err(CoreError::SnapshotHasChildren(_))
+            store.remove_snapshot(&snap_id).await,
+            Err(CoreError::SnapshotInUse(_))
         ));
 
-        assert!(store.remove_snapshot(&child_id).await?.is_some());
-        assert!(store.remove_snapshot(&parent_id).await?.is_some());
+        // Once the fork stops it no longer maps anything and the snapshot can go.
+        store
+            .transition_if_state(
+                &fork.record.id,
+                SandboxState::Running,
+                SandboxState::Stopping,
+                2_000,
+                false,
+            )
+            .await?;
+        assert!(matches!(
+            store.remove_snapshot(&snap_id).await,
+            Err(CoreError::SnapshotInUse(_))
+        ));
+        store
+            .transition_if_state(
+                &fork.record.id,
+                SandboxState::Stopping,
+                SandboxState::Stopped,
+                3_000,
+                true,
+            )
+            .await?;
+        assert!(store.remove_snapshot(&snap_id).await?.is_some());
+        let detached = store.get(&fork.record.id).await?.ok_or("fork missing")?;
+        assert_eq!(detached.record.parent_snapshot, None);
         Ok(())
     }
 
