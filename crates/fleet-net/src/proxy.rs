@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fleet_core::{CoreError, EgressPolicy, SecretBinding};
+use fleet_core::{CoreError, EgressPolicy, OperatorNetPolicy, SecretBinding};
 #[cfg(test)]
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
@@ -27,7 +27,9 @@ const MAX_CONCURRENT_CONNS: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const TUNNEL_MAX_DURATION: Duration = Duration::from_secs(300);
+/// Raw `CONNECT` tunnels and WebSocket upgrades live as long as bytes keep flowing; they are
+/// reaped after this much silence.
+const DEFAULT_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const DEFAULT_ALLOWED_CONNECT_PORT: u16 = 443;
 
@@ -36,6 +38,10 @@ pub struct ProxyConfig {
     pub egress: EgressPolicy,
     pub secrets: Vec<SecretBinding>,
     pub vault: SecretVault,
+    /// Operator-controlled exceptions (internal CIDRs, extra `CONNECT` ports); see ADR 0009.
+    pub operator: OperatorNetPolicy,
+    /// Close raw tunnels and WebSocket upgrades after this long without traffic in either direction.
+    pub tunnel_idle_timeout: Duration,
     #[cfg(test)]
     pub(crate) allow_private_upstreams_for_tests: bool,
     #[cfg(test)]
@@ -51,6 +57,8 @@ impl ProxyConfig {
             egress,
             secrets,
             vault,
+            operator: OperatorNetPolicy::default(),
+            tunnel_idle_timeout: DEFAULT_TUNNEL_IDLE_TIMEOUT,
             #[cfg(test)]
             allow_private_upstreams_for_tests: false,
             #[cfg(test)]
@@ -67,6 +75,8 @@ struct ProxyState {
     vault: SecretVault,
     ca: Option<SandboxCa>,
     upstream_tls: Option<TlsConnector>,
+    operator: OperatorNetPolicy,
+    tunnel_idle_timeout: Duration,
     #[cfg(test)]
     allow_private_upstreams_for_tests: bool,
     #[cfg(test)]
@@ -112,6 +122,8 @@ impl EgressProxy {
             vault: config.vault,
             ca,
             upstream_tls,
+            operator: config.operator,
+            tunnel_idle_timeout: config.tunnel_idle_timeout,
             #[cfg(test)]
             allow_private_upstreams_for_tests: config.allow_private_upstreams_for_tests,
             #[cfg(test)]
@@ -249,6 +261,17 @@ async fn handle_http_forward(
         return Ok(());
     }
 
+    let websocket = is_websocket_upgrade(head);
+    if websocket && !state.secrets.is_empty() {
+        write_http_error(
+            &mut client,
+            "403 Forbidden",
+            "WebSocket upgrades are not available to sandboxes with secret bindings",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let framing = match determine_body_framing(head) {
         Ok(f) => f,
         Err(err) => {
@@ -264,6 +287,15 @@ async fn handle_http_forward(
             return Ok(());
         }
     };
+    if websocket && !body.is_empty() {
+        write_http_error(
+            &mut client,
+            "400 Bad Request",
+            "WebSocket upgrade requests must not carry a body",
+        )
+        .await?;
+        return Ok(());
+    }
 
     // Plaintext HTTP MUST NEVER carry or substitute secret placeholders (ADR 0006).
     let (outbound_bytes, _) =
@@ -284,6 +316,12 @@ async fn handle_http_forward(
         }
     };
 
+    let outbound_bytes = if websocket {
+        with_upgrade_headers(outbound_bytes)
+    } else {
+        outbound_bytes
+    };
+
     timeout(WRITE_TIMEOUT, upstream.write_all(&outbound_bytes))
         .await
         .map_err(|_| "timed out writing upstream HTTP request".to_string())?
@@ -293,8 +331,37 @@ async fn handle_http_forward(
         .map_err(|_| "timed out flushing upstream HTTP request".to_string())?
         .map_err(|e| e.to_string())?;
 
+    if websocket {
+        // The upstream's 101 (or error) response flows through the relay untouched; plaintext
+        // traffic here can never contain substituted secrets because none are bound.
+        relay_with_idle_timeout(&mut client, &mut upstream, state.tunnel_idle_timeout).await;
+        return Ok(());
+    }
+
     copy_upstream_response(&mut upstream, &mut client, None).await?;
     Ok(())
+}
+
+fn is_websocket_upgrade(head: &HttpRequestHead) -> bool {
+    let header_has = |name: &str, token: &str| {
+        head.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(name)
+                && v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+        })
+    };
+    header_has("upgrade", "websocket") && header_has("connection", "upgrade")
+}
+
+/// `build_outbound_request` always closes the head with `Connection: close`; a WebSocket handshake
+/// needs the upgrade headers instead.
+fn with_upgrade_headers(mut outbound: Vec<u8>) -> Vec<u8> {
+    const CLOSE_TAIL: &[u8] = b"Connection: close\r\n\r\n";
+    if outbound.ends_with(CLOSE_TAIL) {
+        outbound.truncate(outbound.len() - CLOSE_TAIL.len());
+        outbound.extend_from_slice(b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    }
+    outbound
 }
 
 async fn handle_connect(
@@ -314,7 +381,7 @@ async fn handle_connect(
         write_http_error(
             &mut client,
             "403 Forbidden",
-            &format!("CONNECT port {port} is not permitted; only port 443 is allowed"),
+            &format!("CONNECT port {port} is not permitted for this sandbox"),
         )
         .await?;
         return Ok(());
@@ -451,11 +518,7 @@ async fn handle_connect(
         copy_upstream_response(&mut upstream_stream, &mut client_tls, scrubber).await?;
     } else {
         let mut upstream_tcp = upstream_tcp;
-        let _ = timeout(
-            TUNNEL_MAX_DURATION,
-            tokio::io::copy_bidirectional(&mut client, &mut upstream_tcp),
-        )
-        .await;
+        relay_with_idle_timeout(&mut client, &mut upstream_tcp, state.tunnel_idle_timeout).await;
     }
     Ok(())
 }
@@ -629,26 +692,87 @@ async fn connect_upstream(
             host,
             port,
             state.allow_private_upstreams_for_tests,
+            &state.operator,
         )
         .await
     }
     #[cfg(not(test))]
     {
-        let _ = state;
-        crate::ssrf::resolve_and_connect(host, port).await
+        crate::ssrf::resolve_and_connect(host, port, &state.operator).await
     }
 }
 
-const fn is_connect_port_allowed(port: u16, state: &ProxyState) -> bool {
+/// `CONNECT` is limited to 443 unless the sandbox opted into `Unrestricted` egress or the operator
+/// listed extra ports. A sandbox with secret bindings stays on 443 because only that path is
+/// TLS-terminated for placeholder substitution.
+fn is_connect_port_allowed(port: u16, state: &ProxyState) -> bool {
     #[cfg(test)]
     {
         if state.allow_any_connect_port_for_tests {
             return port != 0;
         }
     }
-    #[cfg(not(test))]
-    let _ = state;
-    port == DEFAULT_ALLOWED_CONNECT_PORT
+    if port == DEFAULT_ALLOWED_CONNECT_PORT {
+        return true;
+    }
+    if port == 0 || state.ca.is_some() {
+        return false;
+    }
+    matches!(state.egress, EgressPolicy::Unrestricted)
+        || state.operator.extra_connect_ports.contains(&port)
+}
+
+/// Writes and flushes `data`, giving up after `limit` so a peer that stopped reading cannot pin a
+/// tunnel (and its connection permit) forever. Returns `false` on error or timeout.
+async fn write_within<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8], limit: Duration) -> bool {
+    timeout(limit, async {
+        writer.write_all(data).await?;
+        writer.flush().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+/// Copies bytes both ways until both directions finish, an I/O error occurs, or neither side has
+/// sent anything for `idle`. Activity in either direction resets the timer, so a WebSocket that
+/// pings stays up indefinitely while a dead peer is reaped.
+async fn relay_with_idle_timeout<A, B>(a: &mut A, b: &mut B, idle: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buf_a = vec![0u8; 16 * 1024];
+    let mut buf_b = vec![0u8; 16 * 1024];
+    let (mut a_open, mut b_open) = (true, true);
+    while a_open || b_open {
+        let deadline = tokio::time::sleep(idle);
+        tokio::pin!(deadline);
+        tokio::select! {
+            read = a.read(&mut buf_a), if a_open => match read {
+                Ok(0) | Err(_) => {
+                    a_open = false;
+                    let _ = b.shutdown().await;
+                }
+                Ok(n) => {
+                    if !write_within(b, &buf_a[..n], idle).await {
+                        return;
+                    }
+                }
+            },
+            read = b.read(&mut buf_b), if b_open => match read {
+                Ok(0) | Err(_) => {
+                    b_open = false;
+                    let _ = a.shutdown().await;
+                }
+                Ok(n) => {
+                    if !write_within(a, &buf_b[..n], idle).await {
+                        return;
+                    }
+                }
+            },
+            () = &mut deadline => return,
+        }
+    }
 }
 
 fn connect_error_to_http(err: &ConnectError) -> (&'static str, String) {
@@ -820,8 +944,241 @@ mod tests {
         let mut resp2 = String::new();
         s2.read_to_string(&mut resp2).await?;
         assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"));
-        assert!(resp2.contains("port 443"));
+        assert!(resp2.contains("not permitted"));
 
+        proxy.shutdown().await;
+        Ok(())
+    }
+
+    async fn spawn_tcp_echo() -> Result<SocketAddr, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    fn loopback_operator() -> Result<OperatorNetPolicy, Box<dyn std::error::Error>> {
+        Ok(OperatorNetPolicy {
+            allowed_cidrs: vec!["127.0.0.1".parse()?],
+            extra_connect_ports: vec![],
+        })
+    }
+
+    async fn open_tunnel(
+        proxy: &EgressProxy,
+        target: SocketAddr,
+    ) -> Result<(TcpStream, String), Box<dyn std::error::Error>> {
+        let mut client = TcpStream::connect(proxy.addr()).await?;
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if client.read(&mut byte).await? == 0 {
+                break;
+            }
+            head.push(byte[0]);
+        }
+        Ok((client, String::from_utf8_lossy(&head).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn unrestricted_egress_tunnels_arbitrary_ports_only_to_operator_allowed_internal_hosts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let echo = spawn_tcp_echo().await?;
+
+        // Operator allows loopback: an Unrestricted sandbox may tunnel to a non-443 port.
+        let mut cfg = ProxyConfig::new(EgressPolicy::Unrestricted, Vec::new(), SecretVault::new());
+        cfg.operator = loopback_operator()?;
+        let proxy = EgressProxy::start(cfg).await?;
+        let (mut tunnel, head) = open_tunnel(&proxy, echo).await?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        tunnel.write_all(b"ping").await?;
+        let mut got = [0u8; 4];
+        tunnel.read_exact(&mut got).await?;
+        assert_eq!(&got, b"ping");
+        proxy.shutdown().await;
+
+        // Without the operator exception, loopback stays blocked even when Unrestricted.
+        let proxy = EgressProxy::start(ProxyConfig::new(
+            EgressPolicy::Unrestricted,
+            Vec::new(),
+            SecretVault::new(),
+        ))
+        .await?;
+        let (_c, head) = open_tunnel(&proxy, echo).await?;
+        assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+        proxy.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allowlist_mode_needs_operator_port_for_non_443_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let echo = spawn_tcp_echo().await?;
+        let policy = || EgressPolicy::Allowlist {
+            hosts: vec!["127.0.0.1".into()],
+        };
+
+        let mut cfg = ProxyConfig::new(policy(), Vec::new(), SecretVault::new());
+        cfg.operator = loopback_operator()?;
+        let proxy = EgressProxy::start(cfg).await?;
+        let (_c, head) = open_tunnel(&proxy, echo).await?;
+        assert!(head.starts_with("HTTP/1.1 403"), "port not listed: {head}");
+        proxy.shutdown().await;
+
+        let mut cfg = ProxyConfig::new(policy(), Vec::new(), SecretVault::new());
+        cfg.operator = OperatorNetPolicy {
+            allowed_cidrs: vec!["127.0.0.1".parse()?],
+            extra_connect_ports: vec![echo.port()],
+        };
+        let proxy = EgressProxy::start(cfg).await?;
+        let (_c, head) = open_tunnel(&proxy, echo).await?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        proxy.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tunnels_outlive_a_fixed_deadline_while_active_and_close_when_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let echo = spawn_tcp_echo().await?;
+        let mut cfg = ProxyConfig::new(EgressPolicy::Unrestricted, Vec::new(), SecretVault::new());
+        cfg.operator = loopback_operator()?;
+        cfg.tunnel_idle_timeout = Duration::from_millis(400);
+        let proxy = EgressProxy::start(cfg).await?;
+        let (mut tunnel, head) = open_tunnel(&proxy, echo).await?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+        // 1.2s of traffic every 150ms is three idle timeouts long: activity keeps it open.
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tunnel.write_all(b"x").await?;
+            let mut got = [0u8; 1];
+            tunnel.read_exact(&mut got).await?;
+        }
+
+        // Silence beyond the idle timeout closes the tunnel.
+        let mut rest = Vec::new();
+        let closed = timeout(Duration::from_secs(3), tunnel.read_to_end(&mut rest)).await;
+        assert!(closed.is_ok(), "idle tunnel was not closed");
+        proxy.shutdown().await;
+        Ok(())
+    }
+
+    async fn spawn_websocket_upstream() -> Result<SocketAddr, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if !matches!(sock.read(&mut byte).await, Ok(1)) {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if !(text.contains("upgrade: websocket")
+                        && text.contains("connection: upgrade"))
+                    {
+                        let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                        return;
+                    }
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                        .await;
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn plaintext_websocket_upgrade_is_relayed_when_no_secrets_are_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let upstream = spawn_websocket_upstream().await?;
+        let mut cfg = ProxyConfig::new(
+            EgressPolicy::Allowlist {
+                hosts: vec!["127.0.0.1".into()],
+            },
+            Vec::new(),
+            SecretVault::new(),
+        );
+        cfg.operator = loopback_operator()?;
+        let proxy = EgressProxy::start(cfg).await?;
+
+        let mut client = TcpStream::connect(proxy.addr()).await?;
+        client
+            .write_all(
+                format!(
+                    "GET http://{upstream}/socket HTTP/1.1\r\nHost: {upstream}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).await?;
+            head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
+        client.write_all(b"frame").await?;
+        let mut echoed = [0u8; 5];
+        client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"frame");
+        proxy.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_is_refused_when_secrets_are_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vault = SecretVault::new();
+        let binding = SecretBinding {
+            env_var: "TOKEN".into(),
+            placeholder: "__FLEET_SECRET_ws__".into(),
+            allowed_hosts: vec!["api.example.com".into()],
+        };
+        let proxy = EgressProxy::start(ProxyConfig::new(
+            EgressPolicy::Allowlist {
+                hosts: vec!["127.0.0.1".into()],
+            },
+            vec![binding],
+            vault,
+        ))
+        .await?;
+        let mut client = TcpStream::connect(proxy.addr()).await?;
+        client
+            .write_all(
+                b"GET http://127.0.0.1:9/s HTTP/1.1\r\nHost: 127.0.0.1:9\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await?;
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await?;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("secret bindings"));
         proxy.shutdown().await;
         Ok(())
     }

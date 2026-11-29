@@ -50,7 +50,12 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
     let v1 = Router::new()
         .route("/images/pull", post(pull_image))
         .route("/sandboxes", post(create_sandbox).get(list_sandboxes))
-        .route("/sandboxes/{id}", get(get_sandbox).delete(destroy_sandbox))
+        .route(
+            "/sandboxes/{id}",
+            get(get_sandbox)
+                .patch(update_sandbox_lease)
+                .delete(destroy_sandbox),
+        )
         .route("/sandboxes/{id}/exec", post(exec_sandbox))
         .route("/sandboxes/{id}/exec/stream", post(exec_sandbox_stream))
         .route("/sandboxes/{id}/pty", get(crate::pty_ws::pty_websocket))
@@ -60,6 +65,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/sandboxes/{id}/diff", get(diff_sandbox))
         .route("/sandboxes/{id}/export", post(export_sandbox))
         .route("/sandboxes/{id}/stop", post(stop_sandbox))
+        .route("/sandboxes/{id}/start", post(start_sandbox))
         .route("/sandboxes/{id}/snapshots", post(create_snapshot))
         .route("/snapshots", get(list_snapshots))
         .route("/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
@@ -168,8 +174,7 @@ struct CreateSecretSpec {
 #[derive(Debug, Deserialize)]
 struct CreateSandboxBody {
     id: Option<SandboxId>,
-    #[serde(default = "default_image")]
-    image: String,
+    image: Option<String>,
     workspace_id: Option<WorkspaceId>,
     owner_id: Option<OwnerId>,
     workspace_path: Option<String>,
@@ -186,16 +191,12 @@ struct CreateSandboxBody {
     idle_timeout_ms: Option<u64>,
 }
 
-fn default_image() -> String {
-    "ghcr.io/fleet/dev:latest".into()
-}
-
 async fn create_sandbox(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(body): Json<CreateSandboxBody>,
 ) -> Result<(StatusCode, Json<SandboxRecord>), ApiError> {
-    let owner = resolve_owner_for_create(&headers, body.owner_id)?;
+    let owner = resolve_owner_for_create(&state, &headers, body.owner_id)?;
     let sandbox_id = match body.id {
         Some(id) => id,
         None => generate_sandbox_id()?,
@@ -224,28 +225,12 @@ async fn create_sandbox(
         None => None,
     };
 
-    if !matches!(body.egress, EgressPolicy::Disabled) || !body.secrets.is_empty() {
-        validate_env_against_network(&body.env, &body.secrets)?;
-    }
-    if !body.secrets.is_empty() && matches!(body.egress, EgressPolicy::Disabled) {
-        return Err(ApiError::bad_request(
-            "secret bindings require EgressPolicy::Allowlist",
-        ));
-    }
-    // Validate duplicate secret env_vars BEFORE touching SecretVault.
-    let mut seen_secret_vars = BTreeSet::new();
-    for spec in &body.secrets {
-        if !seen_secret_vars.insert(spec.env_var.as_str()) {
-            return Err(ApiError::bad_request("duplicate secret binding env_var"));
-        }
-    }
-
     let mut config = SandboxConfig::new(
         sandbox_id.clone(),
         workspace_id,
         owner,
         SandboxSource::Image {
-            reference: body.image,
+            reference: body.image.unwrap_or_else(|| state.default_image.clone()),
         },
     );
     config.workspace_path = workspace_path;
@@ -253,8 +238,6 @@ async fn create_sandbox(
     if let Some(limits) = body.limits {
         config.limits = limits;
     }
-    config.egress = body.egress;
-    config.env = body.env;
     if let Some(ttl_ms) = body.ttl_ms {
         config.ttl_ms = ttl_ms;
     }
@@ -262,32 +245,16 @@ async fn create_sandbox(
         config.idle_timeout_ms = idle_timeout_ms;
     }
 
-    // Track ONLY placeholders minted by THIS request so error rollback never touches
-    // an existing live sandbox's secrets (e.g., on SandboxAlreadyExists conflict).
-    let mut minted_placeholders: Vec<String> = Vec::with_capacity(body.secrets.len());
-    for spec in body.secrets {
-        let secret_val = match state.resolve_host_secret(&spec.env_var) {
-            Ok(val) => val,
-            Err(err) => {
-                rollback_placeholders(&state, &minted_placeholders);
-                return Err(err);
-            }
-        };
-        let binding = match state.vault.register_for_sandbox(
-            &sandbox_id,
-            spec.env_var,
-            secret_val,
-            spec.allowed_hosts,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                rollback_placeholders(&state, &minted_placeholders);
-                return Err(err.into());
-            }
-        };
-        minted_placeholders.push(binding.placeholder.clone());
-        config.secrets.push(binding);
-    }
+    let minted_placeholders = apply_network_request(
+        &state,
+        &sandbox_id,
+        &mut config,
+        NetworkRequest {
+            egress: body.egress,
+            env: body.env,
+            secrets: body.secrets,
+        },
+    )?;
 
     match state.engine.create(config).await {
         Ok(record) => Ok((StatusCode::CREATED, Json(record))),
@@ -296,6 +263,80 @@ async fn create_sandbox(
             Err(err.into())
         }
     }
+}
+
+/// Egress, env, and secret bindings a create or fork request asks for.
+struct NetworkRequest {
+    egress: EgressPolicy,
+    env: BTreeMap<String, String>,
+    secrets: Vec<CreateSecretSpec>,
+}
+
+/// Validates the network part of a create/fork request and applies it to `config`, minting vault
+/// placeholders for each secret. Returns the placeholders minted by THIS request so the caller can
+/// roll them back if the engine call fails; a failure inside this function rolls back its own.
+/// Rollback never touches another sandbox's secrets (for example on an ID collision).
+fn apply_network_request(
+    state: &ServerState,
+    sandbox_id: &SandboxId,
+    config: &mut SandboxConfig,
+    request: NetworkRequest,
+) -> Result<Vec<String>, ApiError> {
+    let NetworkRequest {
+        egress,
+        env,
+        secrets,
+    } = request;
+
+    if matches!(egress, EgressPolicy::Unrestricted) && !state.allow_unrestricted_egress {
+        return Err(ApiError::forbidden(
+            "unrestricted egress is disabled on this server (operator flag --allow-unrestricted-egress)",
+        ));
+    }
+    if !matches!(egress, EgressPolicy::Disabled) || !secrets.is_empty() {
+        validate_env_against_network(&env, &secrets)?;
+    }
+    if !secrets.is_empty() && !matches!(egress, EgressPolicy::Allowlist { .. }) {
+        return Err(ApiError::bad_request(
+            "secret bindings require EgressPolicy::Allowlist",
+        ));
+    }
+    // Validate duplicate secret env_vars BEFORE touching SecretVault.
+    let mut seen_secret_vars = BTreeSet::new();
+    for spec in &secrets {
+        if !seen_secret_vars.insert(spec.env_var.as_str()) {
+            return Err(ApiError::bad_request("duplicate secret binding env_var"));
+        }
+    }
+
+    config.egress = egress;
+    config.env = env;
+
+    let mut minted_placeholders: Vec<String> = Vec::with_capacity(secrets.len());
+    for spec in secrets {
+        let secret_val = match state.resolve_host_secret(&spec.env_var) {
+            Ok(val) => val,
+            Err(err) => {
+                rollback_placeholders(state, &minted_placeholders);
+                return Err(err);
+            }
+        };
+        let binding = match state.vault.register_for_sandbox(
+            sandbox_id,
+            spec.env_var,
+            secret_val,
+            spec.allowed_hosts,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                rollback_placeholders(state, &minted_placeholders);
+                return Err(err.into());
+            }
+        };
+        minted_placeholders.push(binding.placeholder.clone());
+        config.secrets.push(binding);
+    }
+    Ok(minted_placeholders)
 }
 
 fn rollback_placeholders(state: &ServerState, placeholders: &[String]) {
@@ -315,7 +356,7 @@ async fn list_sandboxes(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Vec<SandboxRecord>>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let records = state.engine.list(owner.as_ref()).await?;
     Ok(Json(records))
 }
@@ -325,7 +366,7 @@ async fn get_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state.engine.get(&id, Some(&owner)).await?;
     Ok(Json(record))
 }
@@ -345,7 +386,7 @@ async fn exec_sandbox(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExecBody>,
 ) -> Result<Json<ExecOutcome>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let req = build_exec_request(body)?;
     let outcome = state.engine.exec(&id, Some(&owner), req).await?;
     Ok(Json(outcome))
@@ -357,7 +398,7 @@ async fn exec_sandbox_stream(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExecBody>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let req = build_exec_request(body)?;
 
     // Verify sandbox ownership, existence, and `Running` state BEFORE returning 200 SSE.
@@ -492,7 +533,7 @@ async fn fs_read(
     Path(id): Path<SandboxId>,
     Json(body): Json<FsReadBody>,
 ) -> Result<Json<FsReadResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let data = state.engine.fs_read(&id, Some(&owner), &body.path).await?;
     Ok(Json(FsReadResponse {
         sandbox_id: id,
@@ -521,7 +562,7 @@ async fn fs_write(
     Path(id): Path<SandboxId>,
     Json(body): Json<FsWriteBody>,
 ) -> Result<Json<FsWriteResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     if body.content.len() > MAX_FS_PAYLOAD_BYTES {
         return Err(ApiError::payload_too_large(format!(
             "fs write exceeds maximum size ({MAX_FS_PAYLOAD_BYTES} bytes)"
@@ -554,7 +595,7 @@ async fn fs_list(
     Path(id): Path<SandboxId>,
     Query(query): Query<FsListQuery>,
 ) -> Result<Json<Vec<FsEntry>>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let entries = state.engine.fs_list(&id, Some(&owner), &query.path).await?;
     Ok(Json(entries))
 }
@@ -564,7 +605,7 @@ async fn diff_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<WorkspaceDiff>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let diff = state.engine.diff(&id, Some(&owner)).await?;
     Ok(Json(diff))
 }
@@ -580,7 +621,7 @@ async fn export_sandbox(
     Path(id): Path<SandboxId>,
     Json(body): Json<ExportBody>,
 ) -> Result<Json<WorkspaceDiff>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let dest = state.resolve_contained_path(&body.out_dir, false).await?;
     let dest_str = dest.to_string_lossy();
     let diff = state.engine.export(&id, Some(&owner), &dest_str).await?;
@@ -592,8 +633,59 @@ async fn stop_sandbox(
     headers: HeaderMap,
     Path(id): Path<SandboxId>,
 ) -> Result<Json<SandboxRecord>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let record = state.engine.stop(&id, Some(&owner)).await?;
+    Ok(Json(record))
+}
+
+async fn start_sandbox(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<SandboxId>,
+) -> Result<Json<SandboxRecord>, ApiError> {
+    let owner = require_owner(&state, &headers)?;
+    let record = state.engine.start(&id, Some(&owner)).await?;
+    Ok(Json(record))
+}
+
+/// `Option<Option<T>>` that tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateLeaseBody {
+    ttl_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    idle_timeout_ms: Option<Option<u64>>,
+    #[serde(default)]
+    touch: bool,
+}
+
+async fn update_sandbox_lease(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<SandboxId>,
+    Json(body): Json<UpdateLeaseBody>,
+) -> Result<Json<SandboxRecord>, ApiError> {
+    let owner = require_owner(&state, &headers)?;
+    let record = state
+        .engine
+        .update_lease(
+            &id,
+            Some(&owner),
+            fleet_engine::LeaseUpdate {
+                ttl_ms: body.ttl_ms,
+                idle_timeout_ms: body.idle_timeout_ms,
+                touch: body.touch,
+            },
+        )
+        .await?;
     Ok(Json(record))
 }
 
@@ -615,7 +707,7 @@ async fn destroy_sandbox(
     Path(id): Path<SandboxId>,
     Query(query): Query<DestroyQuery>,
 ) -> Result<Json<DestroyResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     state.engine.destroy(&id, Some(&owner), query.force).await?;
     Ok(Json(DestroyResponse {
         sandbox_id: id,
@@ -636,7 +728,7 @@ async fn create_snapshot(
     Path(id): Path<SandboxId>,
     Json(body): Json<CreateSnapshotBody>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let snapshot_id = match body.id {
         Some(snap_id) => snap_id,
         None => generate_snapshot_id()?,
@@ -660,7 +752,7 @@ async fn list_snapshots(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Vec<Snapshot>>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let snaps = state.engine.list_snapshots(owner.as_ref()).await?;
     Ok(Json(snaps))
 }
@@ -670,7 +762,7 @@ async fn get_snapshot(
     headers: HeaderMap,
     Path(id): Path<SnapshotId>,
 ) -> Result<Json<Snapshot>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     let snap = state.engine.get_snapshot(&id, Some(&owner)).await?;
     Ok(Json(snap))
 }
@@ -684,6 +776,12 @@ struct ForkSnapshotBody {
     idle_timeout_ms: Option<u64>,
     #[serde(default)]
     require_memory: bool,
+    #[serde(default)]
+    egress: EgressPolicy,
+    #[serde(default)]
+    secrets: Vec<CreateSecretSpec>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 async fn fork_snapshot(
@@ -692,7 +790,7 @@ async fn fork_snapshot(
     Path(snapshot_id): Path<SnapshotId>,
     Json(body): Json<ForkSnapshotBody>,
 ) -> Result<(StatusCode, Json<SandboxRecord>), ApiError> {
-    let owner = resolve_owner_for_create(&headers, body.owner_id)?;
+    let owner = resolve_owner_for_create(&state, &headers, body.owner_id)?;
     let sandbox_id = match body.id {
         Some(id) => id,
         None => generate_sandbox_id()?,
@@ -714,7 +812,17 @@ async fn fork_snapshot(
     if let Some(idle_timeout_ms) = body.idle_timeout_ms {
         config.idle_timeout_ms = idle_timeout_ms;
     }
-    let record = state
+    let minted_placeholders = apply_network_request(
+        &state,
+        &config.id.clone(),
+        &mut config,
+        NetworkRequest {
+            egress: body.egress,
+            env: body.env,
+            secrets: body.secrets,
+        },
+    )?;
+    match state
         .engine
         .fork_with_options(
             &snapshot_id,
@@ -724,8 +832,14 @@ async fn fork_snapshot(
                 require_memory: body.require_memory,
             },
         )
-        .await?;
-    Ok((StatusCode::CREATED, Json(record)))
+        .await
+    {
+        Ok(record) => Ok((StatusCode::CREATED, Json(record))),
+        Err(err) => {
+            rollback_placeholders(&state, &minted_placeholders);
+            Err(err.into())
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -739,7 +853,7 @@ async fn delete_snapshot(
     headers: HeaderMap,
     Path(id): Path<SnapshotId>,
 ) -> Result<Json<DeleteSnapshotResponse>, ApiError> {
-    let owner = require_owner(&headers)?;
+    let owner = require_owner(&state, &headers)?;
     state.engine.delete_snapshot(&id, Some(&owner)).await?;
     Ok(Json(DeleteSnapshotResponse {
         snapshot_id: id,
@@ -752,15 +866,18 @@ async fn reconcile(
     headers: HeaderMap,
     Query(query): Query<ScopeQuery>,
 ) -> Result<Json<ReconcileReport>, ApiError> {
-    let owner = resolve_collection_owner(&headers, query.all)?;
+    let owner = resolve_collection_owner(&state, &headers, query.all)?;
     let report = state.engine.reconcile(owner.as_ref()).await?;
     Ok(Json(report))
 }
 
-fn extract_owner(headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
+/// Reads the single `X-Fleet-Owner` header. When it is absent, an authenticated request (the
+/// server has an API token, so the Bearer check already passed) falls back to the operator's
+/// `--default-owner`; an explicit header always wins (ADR 0009).
+fn extract_owner(state: &ServerState, headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
     let mut values = headers.get_all(OWNER_HEADER).iter();
     let Some(raw) = values.next() else {
-        return Ok(None);
+        return Ok(state.default_owner_for_authenticated());
     };
     if values.next().is_some() {
         return Err(ApiError::bad_request(
@@ -773,24 +890,35 @@ fn extract_owner(headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
     Ok(Some(OwnerId::new(s)?))
 }
 
-pub(crate) fn require_owner(headers: &HeaderMap) -> Result<OwnerId, ApiError> {
-    extract_owner(headers)?.ok_or_else(|| {
+pub(crate) fn require_owner(state: &ServerState, headers: &HeaderMap) -> Result<OwnerId, ApiError> {
+    extract_owner(state, headers)?.ok_or_else(|| {
         ApiError::bad_request("X-Fleet-Owner header is required for owner-scoped operations")
     })
 }
 
-fn resolve_collection_owner(headers: &HeaderMap, all: bool) -> Result<Option<OwnerId>, ApiError> {
+fn resolve_collection_owner(
+    state: &ServerState,
+    headers: &HeaderMap,
+    all: bool,
+) -> Result<Option<OwnerId>, ApiError> {
     if all {
         return Ok(None);
     }
-    Ok(Some(require_owner(headers)?))
+    Ok(Some(require_owner(state, headers)?))
 }
 
 fn resolve_owner_for_create(
+    state: &ServerState,
     headers: &HeaderMap,
     body_owner: Option<OwnerId>,
 ) -> Result<OwnerId, ApiError> {
-    let header_owner = extract_owner(headers)?;
+    // The operator's default owner stands in only when the caller named no owner at all, so an
+    // explicit body `owner_id` is never rejected just because a default exists.
+    let header_owner = if body_owner.is_some() && !headers.contains_key(OWNER_HEADER) {
+        None
+    } else {
+        extract_owner(state, headers)?
+    };
     match (header_owner, body_owner) {
         (Some(hdr), Some(explicit)) if hdr != explicit => Err(ApiError::bad_request(
             "X-Fleet-Owner header must match request body owner_id",

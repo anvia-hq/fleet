@@ -54,6 +54,8 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     let export_dir = tmp_root.join("exported");
     std::fs::create_dir_all(&base_ws)?;
     std::fs::write(base_ws.join("hello.txt"), b"initial\n")?;
+    fleet_storage::LocalStorageDriver::open(data_dir.join("store"))?
+        .install_empty_image("alpine:3.20")?;
 
     let mut guard = TestSandboxGuard {
         fleet_bin: fleet_bin.clone(),
@@ -256,8 +258,14 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
         b"fork-only\n"
     );
 
-    // Deleting snap-e2e-1 while sbx-cli-fork still exists must fail cleanly.
-    assert!(invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"]).is_err());
+    // Disk snapshots are independent copies, so deleting snap-e2e-1 succeeds while the fork lives.
+    let snap_del = invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"])?;
+    assert_eq!(snap_del["deleted"], true);
+    let fork_after = invoke(&["exec", "sbx-cli-fork", "--owner", "alice", "--", "true"]);
+    assert!(
+        fork_after.is_ok(),
+        "fork must keep working after its snapshot is deleted"
+    );
 
     // 5. Diff and export changes from original sandbox.
     let diff = invoke(&["diff", "sbx-cli-e2e", "--owner", "alice"])?;
@@ -288,8 +296,6 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     }
     guard.sandboxes.clear();
 
-    let snap_del = invoke(&["snapshot", "rm", "snap-e2e-1", "--owner", "alice"])?;
-    assert_eq!(snap_del["deleted"], true);
     Ok(())
 }
 
@@ -318,6 +324,8 @@ fn run_with_allowlist_and_secret_injects_only_placeholder_and_cleans_up_ca()
         }
     }
     let _guard = DirGuard(tmp_root.clone());
+    fleet_storage::LocalStorageDriver::open(data_dir.join("store"))?
+        .install_empty_image("alpine:3.20")?;
 
     let raw_secret = "sk-host-only-super-secret-value-42";
     // Exercise the default `--driver shim` path end-to-end: proves `fleet-shim` receives

@@ -796,6 +796,64 @@ mod tests {
         Ok(())
     }
 
+    /// Whether `pid` is still a live process, via `kill -0` so the test needs no `unsafe`.
+    fn process_is_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[tokio::test]
+    async fn background_process_with_redirected_stdio_outlives_exec_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let state = Arc::new(AgentState::new());
+        let server_task = tokio::spawn(serve_stream(server, state));
+        handshake(&mut client).await?;
+
+        // The documented pattern: detach stdio so the exec's pipes close when the shell exits.
+        let mut req = ExecRequest::new(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "nohup sleep 60 >> /dev/null 2>&1 < /dev/null & echo $!".into(),
+        ]);
+        req.timeout_ms = Some(10_000);
+        write_frame(&mut client, &AgentRequest::Exec(req)).await?;
+
+        let mut stdout = Vec::new();
+        let started = std::time::Instant::now();
+        let done = loop {
+            match read_frame::<_, AgentResponse>(&mut client).await? {
+                Some(AgentResponse::ExecStream(chunk)) => {
+                    if matches!(chunk.stream, OutputStream::Stdout) {
+                        stdout.extend_from_slice(&chunk.data);
+                    }
+                }
+                Some(AgentResponse::ExecDone(res)) => break res,
+                other => return Err(format!("unexpected frame: {other:?}").into()),
+            }
+        };
+        let pid = String::from_utf8(stdout)?.trim().to_string();
+
+        // Exec returned promptly (it did not wait for the sleeper) and succeeded...
+        assert_eq!(done.exit_code, 0);
+        assert!(!done.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // ...and the background process is still running after exec completion and teardown.
+        assert!(
+            process_is_alive(&pid),
+            "background pid {pid} must survive exec"
+        );
+
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+        write_frame(&mut client, &AgentRequest::Shutdown).await?;
+        let _ = read_frame::<_, AgentResponse>(&mut client).await?;
+        let _ = server_task.await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn fs_rpcs_read_write_list_stat_and_reject_traversal()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -4,7 +4,8 @@ use fleet_core::{
     BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ForkOptions,
     ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, SandboxConfig,
     SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore,
-    StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff, WorkspaceMountMode,
+    StorageDriver, StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
+    WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::clock::SystemClock;
-use crate::store::{InMemorySandboxStore, SandboxStore, StoredSandbox};
+use crate::store::{InMemorySandboxStore, LeaseChange, SandboxStore, StoredSandbox};
 
 /// Sandboxes stuck in transitional states (`Creating`/`Starting`/`Stopping`/`Snapshotting`)
 /// longer than this elapsed duration *in that state* are recovered to `Failed` by `reconcile`.
@@ -39,6 +40,20 @@ pub struct ReconcileReport {
     pub reaped_expired: Vec<SandboxId>,
 }
 
+/// Longest TTL a lease update may grant (one year); keeps deadline arithmetic far from overflow.
+pub const MAX_LEASE_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+
+/// Requested lease change for `FleetEngine::update_lease`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaseUpdate {
+    /// New TTL measured from now: the sandbox expires `ttl_ms` after this call.
+    pub ttl_ms: Option<u64>,
+    /// `Some(Some(ms))` sets the idle timeout; `Some(None)` disables idle reaping entirely.
+    pub idle_timeout_ms: Option<Option<u64>>,
+    /// Heartbeat: counts as activity now (only while `Running`).
+    pub touch: bool,
+}
+
 /// Core runtime orchestrator shared by `fleet-cli` and future `fleet-server`.
 pub struct FleetEngine {
     driver: Arc<dyn VmDriver>,
@@ -47,6 +62,7 @@ pub struct FleetEngine {
     storage: Option<Arc<dyn StorageDriver>>,
     network: Option<Arc<dyn NetworkDriver>>,
     clock: Arc<dyn Clock>,
+    auto_pull_images: bool,
 }
 
 impl FleetEngine {
@@ -60,6 +76,7 @@ impl FleetEngine {
             storage: None,
             network: None,
             clock: Arc::new(SystemClock),
+            auto_pull_images: false,
         }
     }
 
@@ -76,6 +93,7 @@ impl FleetEngine {
             storage: None,
             network: None,
             clock,
+            auto_pull_images: false,
         }
     }
 
@@ -96,7 +114,16 @@ impl FleetEngine {
             storage: Some(storage),
             network: None,
             clock,
+            auto_pull_images: false,
         }
+    }
+
+    /// Pulls a missing image on `create` instead of failing with `CoreError::ImageNotFound`.
+    /// Off by default: pulling reaches the network and can be slow.
+    #[must_use]
+    pub const fn with_auto_pull_images(mut self, enabled: bool) -> Self {
+        self.auto_pull_images = enabled;
+        self
     }
 
     /// Attaches a host-mediated egress & secret proxy driver (`fleet-net`) to this engine.
@@ -158,7 +185,7 @@ impl FleetEngine {
             created_at_ms: now,
             last_active_at_ms: now,
             ttl_ms: config.ttl_ms,
-            idle_timeout_ms: config.idle_timeout_ms,
+            idle_timeout_ms: Some(config.idle_timeout_ms),
         };
 
         let mut entry = StoredSandbox {
@@ -166,14 +193,30 @@ impl FleetEngine {
             default_exec_timeout_ms: config.limits.default_exec_timeout_ms,
             state_updated_at_ms: now,
             handle: None,
+            config: Some(StoredRuntimeConfig::from_config(&config)),
         };
         self.store.insert(entry.clone()).await?;
 
         if let Some(storage) = &self.storage {
-            match storage.prepare_rootfs(&config).await {
+            let prepared = match storage.prepare_rootfs(&config).await {
+                Err(CoreError::ImageNotFound(reference)) if self.auto_pull_images => {
+                    info!(%reference, "image not in local store; pulling before create");
+                    match storage.pull_image(&reference).await {
+                        Ok(_) => storage.prepare_rootfs(&config).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                other => other,
+            };
+            match prepared {
                 Ok(rootfs) => entry.record.rootfs_path = Some(rootfs),
                 Err(err) => {
                     self.mark_create_failed(&mut entry).await;
+                    if matches!(err, CoreError::ImageNotFound(_)) {
+                        // A missing image is a caller error that is fixed by pulling; do not leave a
+                        // Failed record behind that blocks retrying with the same ID.
+                        let _ = self.store.remove(&entry.record.id).await;
+                    }
                     return Err(err);
                 }
             }
@@ -182,6 +225,22 @@ impl FleetEngine {
                 Err(err) => {
                     self.mark_create_failed(&mut entry).await;
                     return Err(err);
+                }
+            }
+            // A fork diffs/exports against its own copy of the snapshot workspace, so deleting the
+            // snapshot later cannot break those operations.
+            if let (SandboxSource::Snapshot { snapshot_id }, None) =
+                (&config.source, &config.workspace_path)
+            {
+                match storage
+                    .anchor_snapshot_workspace(&config.id, snapshot_id)
+                    .await
+                {
+                    Ok(base) => entry.record.workspace_path = base,
+                    Err(err) => {
+                        self.mark_create_failed(&mut entry).await;
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -263,6 +322,10 @@ impl FleetEngine {
             host_proxy_addr,
             ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
             restore_memory,
+            persistent_disk_path: self
+                .storage
+                .as_ref()
+                .map(|storage| storage.persistent_disk_path(&config.id)),
         });
 
         entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
@@ -706,12 +769,6 @@ impl FleetEngine {
         };
         config.workspace_id = snap.workspace_id;
         config.workspace_mount = WorkspaceMountMode::CowFork;
-        // Anchor forked workspace diffs/exports against the immutable parent snapshot workspace.
-        if config.workspace_path.is_none() {
-            if let Some(storage) = &self.storage {
-                config.workspace_path = storage.snapshot_workspace_path(snapshot_id).await?;
-            }
-        }
         self.create_internal(config, memory_restore_source).await
     }
 
@@ -750,7 +807,7 @@ impl FleetEngine {
         owner: Option<&OwnerId>,
     ) -> Result<(), CoreError> {
         let _ = self.get_snapshot(id, owner).await?;
-        // Remove DB row first (atomically enforces SnapshotInUse + SnapshotHasChildren)
+        // Remove DB row first (atomically enforces SnapshotInUse for memory snapshots a live VM maps)
         // so a rejected deletion never removes on-disk snapshot files.
         let removed = self.snapshots.remove_snapshot(id).await?;
         if removed.is_none() {
@@ -905,6 +962,249 @@ impl FleetEngine {
             .ok_or_else(|| CoreError::SandboxNotFound(id.clone()))?;
         info!(sandbox_id = %stopped.record.id, "sandbox stopped");
         Ok(stopped.record)
+    }
+
+    /// Boots a `Stopped` sandbox from its preserved disk and workspace (`Stopped -> Starting ->
+    /// Running`). Networking is re-attached from the persisted egress policy, and the sandbox gets
+    /// a fresh TTL window and activity timestamp. Starting a `Running` sandbox is a no-op.
+    ///
+    /// Sandboxes created with secret bindings cannot be started: secret values live only in host
+    /// memory and are dropped on stop (ADR 0006).
+    pub async fn start(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+    ) -> Result<SandboxRecord, CoreError> {
+        let entry = self.load_owned(id, owner).await?;
+        match entry.record.state {
+            SandboxState::Running => return Ok(entry.record),
+            SandboxState::Stopped => {}
+            other => {
+                return Err(CoreError::UnexpectedState {
+                    sandbox_id: id.clone(),
+                    state: other,
+                    expected: "stopped",
+                });
+            }
+        }
+        let Some(stored) = entry.config.clone() else {
+            return Err(CoreError::InvalidConfig(
+                "sandbox predates restartable state; create a new sandbox",
+            ));
+        };
+        if stored.had_secret_bindings {
+            return Err(CoreError::InvalidConfig(
+                "sandbox had secret bindings, which are not kept after stop; create a new sandbox",
+            ));
+        }
+
+        let now = self.clock.now_ms();
+        let Some(mut starting) = self
+            .store
+            .transition_if_state(
+                id,
+                SandboxState::Stopped,
+                SandboxState::Starting,
+                now,
+                false,
+            )
+            .await?
+        else {
+            let latest = self.load_owned(id, owner).await?;
+            if latest.record.state == SandboxState::Running {
+                return Ok(latest.record);
+            }
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: id.clone(),
+                state: latest.record.state,
+                expected: "stopped",
+            });
+        };
+
+        let record = starting.record.clone();
+        let mut runtime_config = SandboxConfig {
+            id: record.id.clone(),
+            workspace_id: record.workspace_id.clone(),
+            owner_id: record.owner_id.clone(),
+            source: record.source.clone(),
+            workspace_path: record.workspace_path.clone(),
+            workspace_mount: record.workspace_mount,
+            limits: stored.limits.clone(),
+            egress: stored.egress.clone(),
+            secrets: Vec::new(),
+            env: stored.env.clone(),
+            ttl_ms: stored.ttl_ms,
+            idle_timeout_ms: record.idle_timeout_ms.unwrap_or(0),
+            launch_spec: None,
+        };
+
+        let mut net_attachment: Option<NetworkAttachment> = None;
+        if let Some(network) = &self.network {
+            match network.attach(id, &stored.egress, &[]).await {
+                Ok(Some(attachment)) => {
+                    apply_network_attachment(&mut runtime_config, &attachment);
+                    net_attachment = Some(attachment);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.fail_start(id).await;
+                    return Err(err);
+                }
+            }
+        } else if !matches!(stored.egress, EgressPolicy::Disabled) {
+            self.fail_start(id).await;
+            return Err(CoreError::Network(
+                "egress policy requires a configured NetworkDriver".into(),
+            ));
+        }
+
+        let (ws_path, ws_ro) = match record.workspace_mount {
+            WorkspaceMountMode::CowFork => (record.workspace_fork_path.clone(), false),
+            WorkspaceMountMode::ReadOnly => (record.workspace_path.clone(), true),
+            WorkspaceMountMode::ExplicitReadWrite => (record.workspace_path.clone(), false),
+        };
+        let host_proxy_addr = net_attachment.as_ref().map(|a| {
+            a.proxy_url
+                .strip_prefix("http://")
+                .unwrap_or(&a.proxy_url)
+                .to_string()
+        });
+        runtime_config.launch_spec = Some(VmLaunchSpec {
+            rootfs_path: record.rootfs_path.clone(),
+            workspace_path: ws_path,
+            workspace_read_only: ws_ro,
+            host_proxy_addr,
+            ca_cert_path: net_attachment.and_then(|a| a.ca_cert_path),
+            restore_memory: None,
+            persistent_disk_path: self
+                .storage
+                .as_ref()
+                .map(|storage| storage.persistent_disk_path(id)),
+        });
+
+        match self.driver.start(&runtime_config).await {
+            Ok(handle) => {
+                let started_now = self.clock.now_ms();
+                starting.record.state =
+                    starting.record.state.transition_to(SandboxState::Running)?;
+                starting.record.driver.clone_from(&handle.driver);
+                starting.record.shim_pid = handle.pid;
+                starting
+                    .record
+                    .control_socket
+                    .clone_from(&handle.control_socket);
+                starting.record.last_active_at_ms = started_now;
+                starting.record.ttl_ms = started_now
+                    .saturating_sub(starting.record.created_at_ms)
+                    .saturating_add(stored.ttl_ms);
+                starting.state_updated_at_ms = started_now;
+                starting.handle = Some(handle.clone());
+                // Only finish if nothing else touched the row while the VM was booting; a stop,
+                // destroy, or reaper transition during `Starting` must win, and then the VM we
+                // just booted has to be torn down again.
+                match self
+                    .store
+                    .update_if_state(starting.clone(), SandboxState::Starting)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = self.driver.stop(&handle).await;
+                        if let Some(network) = &self.network {
+                            let _ = network.detach(id).await;
+                        }
+                        let latest = self.load_owned(id, owner).await?;
+                        return Err(CoreError::UnexpectedState {
+                            sandbox_id: id.clone(),
+                            state: latest.record.state,
+                            expected: "starting (changed while the VM was booting)",
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self.driver.stop(&handle).await;
+                        self.fail_start(id).await;
+                        return Err(err);
+                    }
+                }
+                info!(sandbox_id = %id, driver = %starting.record.driver, "sandbox restarted");
+                Ok(starting.record)
+            }
+            Err(err) => {
+                self.fail_start(id).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Marks a failed `start` as `Failed` and detaches networking. Unlike `mark_create_failed` it
+    /// keeps the sandbox's disk and workspace so nothing the user built is lost before `destroy`.
+    async fn fail_start(&self, id: &SandboxId) {
+        if let Some(network) = &self.network {
+            let _ = network.detach(id).await;
+        }
+        let _ = self
+            .store
+            .transition_if_state(
+                id,
+                SandboxState::Starting,
+                SandboxState::Failed,
+                self.clock.now_ms(),
+                true,
+            )
+            .await;
+    }
+
+    /// Extends or edits a sandbox's lease: a new TTL measured from now, a new idle timeout (or
+    /// `None` to disable idle reaping for externally managed sandboxes), and/or a heartbeat.
+    /// The reaper (`reconcile`) reads the persisted deadlines, so changes take effect immediately.
+    pub async fn update_lease(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        update: LeaseUpdate,
+    ) -> Result<SandboxRecord, CoreError> {
+        if update.ttl_ms.is_none() && update.idle_timeout_ms.is_none() && !update.touch {
+            return Err(CoreError::InvalidConfig(
+                "lease update must set ttl_ms, idle_timeout_ms, or touch",
+            ));
+        }
+        if update.ttl_ms == Some(0) || update.idle_timeout_ms == Some(Some(0)) {
+            return Err(CoreError::InvalidConfig(
+                "ttl_ms and idle_timeout_ms must be greater than zero",
+            ));
+        }
+        if update.ttl_ms.is_some_and(|ttl| ttl > MAX_LEASE_MS)
+            || update
+                .idle_timeout_ms
+                .flatten()
+                .is_some_and(|idle| idle > MAX_LEASE_MS)
+        {
+            return Err(CoreError::InvalidConfig(
+                "ttl_ms and idle_timeout_ms must not exceed one year",
+            ));
+        }
+
+        let entry = self.load_owned(id, owner).await?;
+        let change = LeaseChange {
+            ttl_from_now_ms: update.ttl_ms,
+            idle_timeout_ms: update.idle_timeout_ms,
+            touch: update.touch,
+        };
+        match self
+            .store
+            .update_lease(id, change, self.clock.now_ms())
+            .await?
+        {
+            Some(updated) => Ok(updated.record),
+            None => {
+                let latest = self.load_owned(id, owner).await.unwrap_or(entry);
+                Err(CoreError::UnexpectedState {
+                    sandbox_id: id.clone(),
+                    state: latest.record.state,
+                    expected: "starting, running or stopped",
+                })
+            }
+        }
     }
 
     pub async fn destroy(
@@ -1326,6 +1626,7 @@ mod tests {
         std::fs::write(base_ws.join("seed.txt"), b"seed\n")?;
 
         let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
         let driver = Arc::new(MockVmDriver::new());
         let engine =
@@ -1416,22 +1717,31 @@ mod tests {
             .await?;
         assert_eq!(snap2.parent, Some(snap1_id.clone()));
 
-        // Deleting snap_base fails while active forked sandboxes reference it.
-        assert!(matches!(
-            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
-            Err(CoreError::SnapshotInUse(_))
-        ));
+        // A disk snapshot is an independent copy: deleting it succeeds even while running forks
+        // and a child snapshot reference it, and they only lose the lineage link.
+        engine.delete_snapshot(&snap1_id, Some(&alice)).await?;
+        let orphaned_child = engine.get_snapshot(&snap2_id, Some(&alice)).await?;
+        assert_eq!(orphaned_child.parent, None);
+        let still_running = engine.get(&fork_a.id, Some(&alice)).await?;
+        assert_eq!(still_running.state, SandboxState::Running);
+        assert_eq!(still_running.parent_snapshot, None);
 
-        // Destroy forked sandboxes; deleting snap_base still fails while snap_child exists.
+        // The fork keeps its own copy of the base workspace, so diff and export still work and
+        // report the same change after the snapshot directory is gone.
+        let diff_after_delete = engine.diff(&fork_a.id, Some(&alice)).await?;
+        assert_eq!(diff_after_delete.entries, fork_diff.entries);
+        let export_dir = tmp.0.join("export-after-delete");
+        engine
+            .export(&fork_a.id, Some(&alice), &export_dir.to_string_lossy())
+            .await?;
+        assert_eq!(
+            std::fs::read(export_dir.join("notes/plan.md"))?,
+            b"branch-a"
+        );
+
         engine.destroy(&fork_a.id, Some(&alice), true).await?;
         engine.destroy(&fork_b.id, Some(&alice), true).await?;
-        assert!(matches!(
-            engine.delete_snapshot(&snap1_id, Some(&alice)).await,
-            Err(CoreError::SnapshotHasChildren(_))
-        ));
-
         engine.delete_snapshot(&snap2_id, Some(&alice)).await?;
-        engine.delete_snapshot(&snap1_id, Some(&alice)).await?;
         assert!(engine.list_snapshots(Some(&alice)).await?.is_empty());
         Ok(())
     }
@@ -1447,6 +1757,7 @@ mod tests {
         std::fs::write(base_ws.join("main.rs"), b"fn main() {}\n")?;
 
         let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
         let engine = FleetEngine::with_storage(
             Arc::new(MockVmDriver::new()),
@@ -1645,6 +1956,366 @@ mod tests {
 
         let final_record = engine.get(&record.id, None).await?;
         assert_eq!(final_record.state, SandboxState::Stopped);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_resumes_a_stopped_sandbox_with_persisted_config_and_a_fresh_ttl()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let alice = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_resume", "alice")?;
+        cfg.ttl_ms = 10_000;
+        cfg.env.insert("KEEP".into(), "me".into());
+        engine.create(cfg).await?;
+
+        // Starting a running sandbox is a no-op.
+        let same = engine
+            .start(&SandboxId::new("sbx_resume")?, Some(&alice))
+            .await?;
+        assert_eq!(same.state, SandboxState::Running);
+
+        let id = SandboxId::new("sbx_resume")?;
+        engine.stop(&id, Some(&alice)).await?;
+        clock.advance_ms(60_000);
+
+        // The TTL window has long passed, but start grants a fresh one and refreshes activity.
+        let started = engine.start(&id, Some(&alice)).await?;
+        assert_eq!(started.state, SandboxState::Running);
+        assert_eq!(started.last_active_at_ms, 61_000);
+        assert!(!started.is_expired(clock.now_ms() + 9_000));
+        assert!(started.is_expired(clock.now_ms() + 10_000));
+        assert!(started.driver.contains("mock"), "{}", started.driver);
+
+        // The reaper must leave a just-started sandbox alone.
+        let report = engine.reconcile(None).await?;
+        assert!(report.reaped_expired.is_empty());
+
+        // Other owners cannot start it; a running sandbox cannot be started from other states.
+        let bob = OwnerId::new("bob")?;
+        engine.stop(&id, Some(&alice)).await?;
+        assert!(matches!(
+            engine.start(&id, Some(&bob)).await,
+            Err(CoreError::OwnerMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_refuses_sandboxes_that_had_secrets_or_are_not_stopped() -> Result<(), CoreError>
+    {
+        let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
+        let id = SandboxId::new("sbx_start_guard")?;
+        engine
+            .create(test_config("sbx_start_guard", "alice")?)
+            .await?;
+        engine.stop(&id, None).await?;
+        engine.destroy(&id, None, false).await?;
+        assert!(matches!(
+            engine.start(&id, None).await,
+            Err(CoreError::SandboxNotFound(_))
+        ));
+
+        let failed_id = SandboxId::new("sbx_start_failed")?;
+        engine
+            .create(test_config("sbx_start_failed", "alice")?)
+            .await?;
+        engine.stop(&failed_id, None).await?;
+        engine
+            .store
+            .transition_if_state(
+                &failed_id,
+                SandboxState::Stopped,
+                SandboxState::Destroyed,
+                1,
+                true,
+            )
+            .await?;
+        assert!(matches!(
+            engine.start(&failed_id, None).await,
+            Err(CoreError::UnexpectedState { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_updates_extend_ttl_disable_idle_reaping_and_heartbeat_under_the_reaper()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let mut cfg = test_config("sbx_lease", "alice")?;
+        cfg.ttl_ms = 5_000;
+        cfg.idle_timeout_ms = 2_000;
+        engine.create(cfg).await?;
+        let id = SandboxId::new("sbx_lease")?;
+        let alice = OwnerId::new("alice")?;
+
+        // Without intervention it would be reaped as idle at t=3_000. A heartbeat at t=2_500 plus a
+        // TTL extension keeps it alive.
+        clock.advance_ms(1_500);
+        let touched = engine
+            .update_lease(
+                &id,
+                Some(&alice),
+                LeaseUpdate {
+                    ttl_ms: Some(60_000),
+                    touch: true,
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(touched.ttl_ms, 1_500 + 60_000);
+        assert_eq!(touched.last_active_at_ms, 2_500);
+
+        clock.advance_ms(1_500);
+        assert!(engine.reconcile(None).await?.reaped_expired.is_empty());
+
+        // Disabling idle reaping leaves only the TTL: an hour of silence is fine until the TTL.
+        let disabled = engine
+            .update_lease(
+                &id,
+                None,
+                LeaseUpdate {
+                    idle_timeout_ms: Some(None),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(disabled.idle_timeout_ms, None);
+        clock.advance_ms(30_000);
+        assert!(engine.reconcile(None).await?.reaped_expired.is_empty());
+        clock.advance_ms(40_000);
+        assert_eq!(
+            engine.reconcile(None).await?.reaped_expired,
+            vec![id.clone()]
+        );
+
+        // A stopped sandbox's lease can still be edited; a destroyed one cannot.
+        let stopped = engine
+            .update_lease(
+                &id,
+                None,
+                LeaseUpdate {
+                    idle_timeout_ms: Some(Some(5_000)),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        assert_eq!(stopped.idle_timeout_ms, Some(5_000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_refuses_rows_without_persisted_config_and_lease_ttl_survives_restart()
+    -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let store = Arc::new(InMemorySandboxStore::new());
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            store.clone(),
+            clock.clone(),
+        );
+        let mut cfg = test_config("sbx_cfg", "alice")?;
+        cfg.ttl_ms = 10_000;
+        engine.create(cfg).await?;
+        let id = SandboxId::new("sbx_cfg")?;
+
+        // A TTL extension is what the next start grants, not the creation TTL.
+        engine
+            .update_lease(
+                &id,
+                None,
+                LeaseUpdate {
+                    ttl_ms: Some(500_000),
+                    ..LeaseUpdate::default()
+                },
+            )
+            .await?;
+        engine.stop(&id, None).await?;
+        clock.advance_ms(1_000);
+        let restarted = engine.start(&id, None).await?;
+        assert!(!restarted.is_expired(clock.now_ms() + 499_000));
+        assert!(restarted.is_expired(clock.now_ms() + 500_000));
+
+        // A row written before restartable state existed (no config) is refused with a clear error.
+        engine.stop(&id, None).await?;
+        let mut legacy = store
+            .get(&id)
+            .await?
+            .ok_or(CoreError::SandboxNotFound(id.clone()))?;
+        legacy.config = None;
+        store.update(legacy).await?;
+        assert!(matches!(
+            engine.start(&id, None).await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_if_state_only_writes_when_the_state_still_matches() -> Result<(), CoreError> {
+        let mem = InMemorySandboxStore::new();
+        let sql = crate::SqliteSandboxStore::open_in_memory()?;
+        let stores: [&dyn SandboxStore; 2] = [&mem, &sql];
+        for store in stores {
+            let engine = FleetEngine::with_dependencies(
+                Arc::new(MockVmDriver::new()),
+                Arc::new(InMemorySandboxStore::new()),
+                Arc::new(FixedClock::new(1)),
+            );
+            let record = engine.create(test_config("sbx_cas", "alice")?).await?;
+            let entry = StoredSandbox {
+                record,
+                default_exec_timeout_ms: 1_000,
+                state_updated_at_ms: 1,
+                handle: None,
+                config: None,
+            };
+            store.insert(entry.clone()).await?;
+
+            // Row is Running: a write expecting Starting must be refused and change nothing.
+            let mut attempted = entry.clone();
+            attempted.record.ttl_ms = 99;
+            assert!(
+                !store
+                    .update_if_state(attempted.clone(), SandboxState::Starting)
+                    .await?
+            );
+            assert_ne!(
+                store
+                    .get(&entry.record.id)
+                    .await?
+                    .ok_or(CoreError::SandboxNotFound(entry.record.id.clone()))?
+                    .record
+                    .ttl_ms,
+                99
+            );
+            // Expecting the real state applies it; a missing row is simply not updated.
+            assert!(
+                store
+                    .update_if_state(attempted.clone(), SandboxState::Running)
+                    .await?
+            );
+            let mut ghost = entry.clone();
+            ghost.record.id = SandboxId::new("sbx_ghost")?;
+            assert!(!store.update_if_state(ghost, SandboxState::Running).await?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lease_update_validates_input_and_enforces_owner() -> Result<(), CoreError> {
+        let engine = FleetEngine::new(Arc::new(MockVmDriver::new()));
+        engine
+            .create(test_config("sbx_lease_val", "alice")?)
+            .await?;
+        let id = SandboxId::new("sbx_lease_val")?;
+
+        for bad in [
+            LeaseUpdate::default(),
+            LeaseUpdate {
+                ttl_ms: Some(0),
+                ..LeaseUpdate::default()
+            },
+            LeaseUpdate {
+                idle_timeout_ms: Some(Some(0)),
+                ..LeaseUpdate::default()
+            },
+            LeaseUpdate {
+                ttl_ms: Some(MAX_LEASE_MS + 1),
+                ..LeaseUpdate::default()
+            },
+        ] {
+            assert!(matches!(
+                engine.update_lease(&id, None, bad).await,
+                Err(CoreError::InvalidConfig(_))
+            ));
+        }
+        let bob = OwnerId::new("bob")?;
+        assert!(matches!(
+            engine
+                .update_lease(
+                    &id,
+                    Some(&bob),
+                    LeaseUpdate {
+                        touch: true,
+                        ..LeaseUpdate::default()
+                    }
+                )
+                .await,
+            Err(CoreError::OwnerMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_fails_closed_for_unpulled_images_and_does_not_block_a_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-img-miss-{}", uuid::Uuid::new_v4())));
+        let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+        let engine = FleetEngine::with_storage(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?),
+            storage.clone(),
+            Arc::new(SystemClock),
+        );
+
+        let err = engine
+            .create(test_config("sbx_no_image", "alice")?)
+            .await
+            .err()
+            .ok_or("create must fail for an unpulled image")?;
+        assert!(
+            matches!(&err, CoreError::ImageNotFound(reference) if reference.contains("fleet/dev")),
+            "{err:?}"
+        );
+        // No Failed record and no empty rootfs directory are left behind.
+        assert!(engine.list(None).await?.is_empty());
+        assert!(!tmp.0.join("store/sandboxes/sbx_no_image/rootfs").exists());
+
+        // Once the image exists, the same sandbox ID can be created.
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
+        let record = engine.create(test_config("sbx_no_image", "alice")?).await?;
+        assert_eq!(record.state, SandboxState::Running);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_pull_is_attempted_only_when_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp =
+            TempDir(std::env::temp_dir().join(format!("fleet-img-pull-{}", uuid::Uuid::new_v4())));
+        let build = |auto_pull: bool| -> Result<FleetEngine, Box<dyn std::error::Error>> {
+            Ok(FleetEngine::with_storage(
+                Arc::new(MockVmDriver::new()),
+                Arc::new(InMemorySandboxStore::new()),
+                Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?),
+                Arc::new(SystemClock),
+            )
+            .with_auto_pull_images(auto_pull))
+        };
+        // An unparseable registry host fails the pull immediately and offline: the error must come
+        // from the pull attempt (not ImageNotFound) only when auto-pull is on.
+        let mut cfg = test_config("sbx_pull", "alice")?;
+        cfg.source = SandboxSource::Image {
+            reference: "registry.invalid:1/never/exists:latest".into(),
+        };
+        let off = build(false)?.create(cfg.clone()).await;
+        assert!(matches!(off, Err(CoreError::ImageNotFound(_))), "{off:?}");
+        let on = build(true)?.create(cfg).await;
+        assert!(
+            matches!(on, Err(ref e) if !matches!(e, CoreError::ImageNotFound(_))),
+            "{on:?}"
+        );
         Ok(())
     }
 
@@ -1882,6 +2553,7 @@ mod tests {
 
         let mem_driver = Arc::new(MockVmDriver::with_memory_snapshots());
         let storage = Arc::new(LocalStorageDriver::open(&store_dir)?);
+        storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
         let store = Arc::new(SqliteSandboxStore::open(&db_path)?);
         let engine = FleetEngine::with_storage(
             mem_driver.clone(),

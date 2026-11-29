@@ -130,7 +130,7 @@ fn openapi_parameters() -> Value {
             "name": "X-Fleet-Owner",
             "in": "header",
             "required": true,
-            "description": "Caller owner identifier enforcing multi-user sandbox and snapshot isolation (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`).",
+            "description": "Caller owner identifier enforcing multi-user sandbox and snapshot isolation (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). Optional when the server runs with --default-owner and an API token: authenticated requests without the header act as that owner. An explicit header always wins.",
             "schema": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": ID_PATTERN, "examples": ["alice"] }
         },
         "XFleetOwnerOptional": {
@@ -226,6 +226,7 @@ fn openapi_paths() -> Value {
                     "400": { "description": "Invalid config, env collision, or missing owner", "content": err },
                     "401": { "description": "Unauthorized", "content": err },
                     "403": { "description": "Secret not allowlisted, path escape, or RW mount disabled", "content": err },
+                    "404": { "description": "Image has not been pulled (code image_not_found); pull it first or run the server with --auto-pull-images", "content": err },
                     "409": { "description": "Sandbox ID already exists", "content": err },
                     "500": { "description": "Driver or storage failure", "content": err },
                     "502": { "description": "Host egress network proxy failure", "content": err }
@@ -269,6 +270,29 @@ fn openapi_paths() -> Value {
                     "401": { "description": "Unauthorized", "content": err },
                     "403": { "description": "Owned by another user", "content": err },
                     "404": { "description": "Sandbox not found", "content": err }
+                }
+            },
+            "patch": {
+                "tags": ["Sandboxes"],
+                "summary": "Extend or edit a sandbox lease (TTL, idle timeout, heartbeat)",
+                "parameters": [
+                    { "$ref": "#/components/parameters/SandboxIdPath" },
+                    { "$ref": "#/components/parameters/XFleetOwner" }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LeaseUpdateBody" } } }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Updated sandbox record",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SandboxRecord" } } }
+                    },
+                    "400": { "description": "Empty or invalid lease update, or missing X-Fleet-Owner header", "content": err },
+                    "401": { "description": "Unauthorized", "content": err },
+                    "403": { "description": "Owned by another user", "content": err },
+                    "404": { "description": "Sandbox not found", "content": err },
+                    "409": { "description": "Sandbox is not starting, running, or stopped", "content": err }
                 }
             },
             "delete": {
@@ -316,6 +340,28 @@ fn openapi_paths() -> Value {
                     "403": { "description": "Owned by another user", "content": err },
                     "404": { "description": "Sandbox not found", "content": err },
                     "409": { "description": "Invalid state transition", "content": err }
+                }
+            }
+        },
+        "/v1/sandboxes/{id}/start": {
+            "post": {
+                "tags": ["Sandboxes"],
+                "summary": "Start a stopped sandbox from its preserved disk and workspace",
+                "description": "Re-attaches the persisted egress policy and grants a fresh TTL window. Starting a running sandbox is a no-op. Sandboxes created with secret bindings cannot be restarted.",
+                "parameters": [
+                    { "$ref": "#/components/parameters/SandboxIdPath" },
+                    { "$ref": "#/components/parameters/XFleetOwner" }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Sandbox running",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SandboxRecord" } } }
+                    },
+                    "400": { "description": "Missing owner header, or the sandbox cannot be restarted (secret bindings)", "content": err },
+                    "401": { "description": "Unauthorized", "content": err },
+                    "403": { "description": "Owned by another user", "content": err },
+                    "404": { "description": "Sandbox not found", "content": err },
+                    "409": { "description": "Sandbox is not stopped", "content": err }
                 }
             }
         },
@@ -761,6 +807,14 @@ fn openapi_core_schemas() -> Value {
                             "items": { "type": "string", "example": "api.openai.com" }
                         }
                     }
+                },
+                {
+                    "type": "object",
+                    "description": "Any public host on any port through the host proxy. Requires the operator flag --allow-unrestricted-egress and cannot be combined with secrets.",
+                    "required": ["mode"],
+                    "properties": {
+                        "mode": { "const": "unrestricted" }
+                    }
                 }
             ]
         },
@@ -785,7 +839,7 @@ fn openapi_core_schemas() -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": ["string", "null"], "example": "sbx-demo" },
-                "image": { "type": "string", "default": "ghcr.io/fleet/dev:latest", "example": "alpine:3.20" },
+                "image": { "type": "string", "example": "alpine:3.20", "description": "OCI image reference. Defaults to the server's --default-image / FLEET_DEFAULT_IMAGE (alpine:3.20 unless configured). It must already be pulled unless the server runs with --auto-pull-images." },
                 "workspace_id": { "type": ["string", "null"], "example": "default" },
                 "owner_id": { "type": ["string", "null"], "example": "alice" },
                 "workspace_path": { "type": ["string", "null"], "description": "Host directory strictly contained inside `--workspace-root`." },
@@ -850,8 +904,18 @@ fn openapi_sandbox_schemas() -> Value {
                 "parent_snapshot": { "type": "string" },
                 "created_at_ms": { "type": "integer", "minimum": 0 },
                 "last_active_at_ms": { "type": "integer", "minimum": 0 },
-                "ttl_ms": { "type": "integer", "minimum": 1 },
-                "idle_timeout_ms": { "type": "integer", "minimum": 1 }
+                "ttl_ms": { "type": "integer", "minimum": 1, "description": "Lifetime from creation; a lease update moves the deadline to now + the requested ttl_ms." },
+                "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "null means idle reaping is disabled." }
+            }
+        },
+        "LeaseUpdateBody": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "At least one field is required.",
+            "properties": {
+                "ttl_ms": { "type": "integer", "minimum": 1, "description": "New TTL measured from now (max one year)." },
+                "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "New idle timeout, or null to disable idle reaping." },
+                "touch": { "type": "boolean", "description": "Heartbeat: record activity now (Running sandboxes only)." }
             }
         },
         "ExecBody": {
@@ -1036,7 +1100,14 @@ fn openapi_snapshot_schemas() -> Value {
                 "limits": { "oneOf": [{ "$ref": "#/components/schemas/ResourceLimits" }, { "type": "null" }] },
                 "ttl_ms": { "type": ["integer", "null"], "minimum": 1 },
                 "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1 },
-                "require_memory": { "type": "boolean", "default": false, "description": "Fail closed (501) if Tier 3 live memory restore cannot be used." }
+                "require_memory": { "type": "boolean", "default": false, "description": "Fail closed (501) if Tier 3 live memory restore cannot be used." },
+                "egress": { "$ref": "#/components/schemas/EgressPolicy" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "secrets": {
+                    "type": "array",
+                    "description": "Host secrets to bind; same rules as sandbox creation (requires an allowlist egress policy).",
+                    "items": { "$ref": "#/components/schemas/CreateSecretSpec" }
+                }
             }
         },
         "DeleteSnapshotResponse": {

@@ -1,5 +1,96 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// A CIDR block (`10.0.0.0/8`, `fd00::/8`, or a bare address meaning a single host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpCidr {
+    /// Returns `true` when `ip` falls inside this block. IPv4-mapped IPv6 addresses are compared
+    /// as IPv4 so `::ffff:10.0.0.1` cannot slip past an IPv4 block (or into one) by encoding.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, canonical_ip(ip)) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                prefix_matches(&net.octets(), &ip.octets(), self.prefix)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                prefix_matches(&net.octets(), &ip.octets(), self.prefix)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for IpCidr {
+    type Err = &'static str;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (addr_part, prefix_part) = match raw.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = addr_part
+            .trim()
+            .parse()
+            .map_err(|_| "CIDR must be an IP address with an optional /prefix")?;
+        let addr = canonical_ip(addr);
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix_part {
+            None => max,
+            Some(p) => p
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| "CIDR prefix must be a number")?,
+        };
+        if prefix > max {
+            return Err("CIDR prefix is out of range");
+        }
+        Ok(Self { addr, prefix })
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn prefix_matches(net: &[u8], ip: &[u8], prefix: u8) -> bool {
+    let full = usize::from(prefix / 8);
+    let rem = prefix % 8;
+    if net[..full] != ip[..full] {
+        return false;
+    }
+    if rem == 0 {
+        return true;
+    }
+    let mask = 0xffu8 << (8 - rem);
+    (net[full] & mask) == (ip[full] & mask)
+}
+
+/// Operator-level exceptions to the default egress hardening (ADR 0009). Sandbox owners cannot set
+/// these; only whoever launches the server/CLI can.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorNetPolicy {
+    /// Blocked-by-default ranges the operator explicitly lets sandboxes reach (for example a LAN
+    /// control plane). Every other blocked range stays blocked.
+    pub allowed_cidrs: Vec<IpCidr>,
+    /// Extra `CONNECT` ports allowed in addition to 443.
+    pub extra_connect_ports: Vec<u16>,
+}
+
+impl OperatorNetPolicy {
+    /// Returns `true` when `ip` is reachable: not in a hardened range, or explicitly allowed.
+    #[must_use]
+    pub fn permits_ip(&self, ip: IpAddr) -> bool {
+        !is_blocked_ip(ip) || self.allowed_cidrs.iter().any(|cidr| cidr.contains(ip))
+    }
+}
+
 /// Returns `true` if `ip` belongs to ANY RFC 6890 non-global / private / loopback /
 /// link-local / metadata / CGNAT / NAT64 / tunneling / documentation / multicast / reserved
 /// range that untrusted sandboxes must never reach.
@@ -248,5 +339,33 @@ mod tests {
         assert!(!is_valid_host_pattern("*.com"));
         assert!(!is_valid_host_pattern("*.1.2.3.4"));
         assert!(!is_valid_host_pattern("a.*.example.com"));
+    }
+
+    #[test]
+    fn cidr_parses_matches_and_normalizes_mapped_addresses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let net: IpCidr = "100.64.0.0/10".parse()?;
+        assert!(net.contains("100.127.255.255".parse()?));
+        assert!(!net.contains("100.128.0.1".parse()?));
+        assert!(net.contains("::ffff:100.64.0.9".parse()?));
+        let host: IpCidr = "127.0.0.1".parse()?;
+        assert!(host.contains("127.0.0.1".parse()?));
+        assert!(!host.contains("127.0.0.2".parse()?));
+        assert!("10.0.0.0/33".parse::<IpCidr>().is_err());
+        assert!("not-an-ip/8".parse::<IpCidr>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn operator_policy_only_unblocks_listed_ranges() -> Result<(), Box<dyn std::error::Error>> {
+        let policy = OperatorNetPolicy {
+            allowed_cidrs: vec!["192.168.1.0/24".parse()?],
+            extra_connect_ports: vec![],
+        };
+        assert!(policy.permits_ip("192.168.1.20".parse()?));
+        assert!(!policy.permits_ip("192.168.2.20".parse()?));
+        assert!(!policy.permits_ip("169.254.169.254".parse()?));
+        assert!(policy.permits_ip("93.184.216.34".parse()?));
+        Ok(())
     }
 }

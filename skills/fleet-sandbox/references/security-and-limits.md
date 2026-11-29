@@ -22,7 +22,7 @@
 | --- | --- |
 | vCPUs / memory / disk | 2 / 512 MiB / 2048 MiB |
 | Exec timeout | 60 s (`timeout_ms` overrides per call) |
-| Sandbox TTL | 30 min; idle timeout also applies |
+| Sandbox TTL | 30 min; idle timeout also applies. `sandbox_extend` / `PATCH` moves the TTL deadline (max one year from now) and can disable idle reaping |
 | File write size | 512 KiB per `fs_write` |
 | HTTP request body | 2 MiB |
 | Reserved env names | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `FTP_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CARGO_HTTP_CAINFO`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` (managed by the host proxy; rejected in `exec` always, and in `create` whenever egress or secrets are enabled) |
@@ -37,6 +37,9 @@ For files larger than 512 KiB, have a command inside the sandbox produce them (d
 | `forbidden`: secret not in allowlist | The operator did not pass `--allow-secret-env NAME`. Ask them, or run without that secret. |
 | `bad_request`: secret bindings require allowlist | Add `egress_hosts` / `--allow-host` for the secret's hosts. |
 | `bad_request`: env must not override proxy/CA variables | Remove the reserved variable from `env`. |
+| `forbidden`: unrestricted egress is disabled | The operator did not pass `--allow-unrestricted-egress`. Use `egress_hosts` with the exact hosts instead. |
+| `image_not_found` (404) | The image was never pulled. Run `image_pull` / `fleet image pull`, or ask the operator to enable `--auto-pull-images`. |
+| `bad_request`: sandbox had secret bindings | Sandboxes created with secrets cannot be restarted (secret values are never stored). Create a new sandbox. |
 | `forbidden`: explicit_read_write disabled | Use the default `cow_fork` mount and `export` the results. |
 | MCP result text `unknown argument '...'` (or `'x' is required`, invalid ID) | The tool rejected the arguments before dispatch; these arrive as plain text with `isError: true`, not as a JSON error body. Remove or fix the argument (for example `owner_id` is never accepted). |
 | Command cannot reach a host | Not in the allowlist, or it resolves to a blocked private address. Add the exact host if it is legitimate. |

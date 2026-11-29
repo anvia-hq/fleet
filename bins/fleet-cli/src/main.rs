@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fleet_core::{
-    BackendAbiVersion, CoreError, DiffKind, EgressPolicy, ForkOptions, PtyOutputEvent,
-    ResourceLimits, SandboxConfig, SandboxSource, SnapshotOptions, VmDriver, WorkspaceMountMode,
+    BackendAbiVersion, CoreError, DiffKind, EgressPolicy, ForkOptions, IpCidr, OperatorNetPolicy,
+    PtyOutputEvent, ResourceLimits, SandboxConfig, SandboxSource, SnapshotOptions, VmDriver,
+    WorkspaceMountMode,
 };
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_net::{HostNetworkDriver, SecretVault};
@@ -64,6 +65,29 @@ struct Cli {
     /// Data directory for SQLite WAL metadata and content-addressed storage.
     #[arg(long, global = true, env = "FLEET_HOME")]
     data_dir: Option<PathBuf>,
+
+    /// CIDR or IP that sandboxes may reach although it is normally blocked, such as loopback or a
+    /// LAN control plane (repeatable or comma separated). Everything else stays blocked.
+    #[arg(
+        long = "allow-egress-cidr",
+        global = true,
+        env = "FLEET_ALLOW_EGRESS_CIDRS",
+        value_delimiter = ','
+    )]
+    allow_egress_cidrs: Vec<String>,
+
+    /// Extra `CONNECT` port sandboxes may tunnel to besides 443 (repeatable or comma separated).
+    #[arg(
+        long = "allow-connect-port",
+        global = true,
+        env = "FLEET_ALLOW_CONNECT_PORTS",
+        value_delimiter = ','
+    )]
+    allow_connect_ports: Vec<u16>,
+
+    /// Pull a missing image when a sandbox is created instead of failing.
+    #[arg(long, global = true, env = "FLEET_AUTO_PULL_IMAGES")]
+    auto_pull: bool,
 
     /// Path to the `fleet-shim` binary (used when `--driver shim` or `--driver libkrun`).
     #[arg(long, global = true, env = "FLEET_SHIM_BIN")]
@@ -149,7 +173,7 @@ enum Command {
 
     /// Create and start a persistent sandbox tracked in SQLite WAL state.
     Create {
-        #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
+        #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
         image: String,
 
         #[arg(long)]
@@ -266,6 +290,38 @@ enum Command {
         owner: Option<OwnerId>,
     },
 
+    /// Start a stopped sandbox from its preserved disk and workspace.
+    Start {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
+    /// Extend a sandbox lease: new TTL from now, a new idle timeout, and/or a heartbeat.
+    Extend {
+        sandbox_id: SandboxId,
+
+        /// New TTL in milliseconds, measured from now.
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+
+        /// New idle timeout in milliseconds.
+        #[arg(long, conflicts_with = "no_idle_timeout")]
+        idle_timeout_ms: Option<u64>,
+
+        /// Disable idle reaping (the TTL still applies).
+        #[arg(long)]
+        no_idle_timeout: bool,
+
+        /// Record activity now (heartbeat).
+        #[arg(long)]
+        touch: bool,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+    },
+
     /// Stop a running sandbox.
     Stop {
         sandbox_id: SandboxId,
@@ -296,7 +352,7 @@ enum Command {
 
     /// Create an ephemeral sandbox, run one command, and tear the sandbox down cleanly.
     Run {
-        #[arg(long, default_value = "ghcr.io/fleet/dev:latest")]
+        #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
         image: String,
 
         #[arg(long)]
@@ -327,6 +383,11 @@ enum Command {
         /// Hostnames or wildcard patterns (`*.example.com`) permitted for outbound egress (repeatable).
         #[arg(long = "allow-host")]
         allow_hosts: Vec<String>,
+
+        /// Allow any public host on any port through the host proxy (SSRF blocking stays on).
+        /// Cannot be combined with --secret or --allow-host.
+        #[arg(long = "allow-all-egress", conflicts_with_all = ["allow_hosts", "secrets"])]
+        allow_all_egress: bool,
 
         /// Host secret binding in ENV_VAR=host1,host2 format; reads value from host env and injects only a placeholder into the sandbox (repeatable).
         #[arg(long = "secret", value_parser = parse_secret_spec)]
@@ -553,6 +614,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 
     let vault = SecretVault::new();
+    let operator_net = parse_operator_net(&cli.allow_egress_cidrs, &cli.allow_connect_ports)?;
     let engine = build_engine(
         cli.driver,
         &data_dir,
@@ -561,6 +623,8 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         cli.run_dir,
         fc_opts,
         vault.clone(),
+        operator_net,
+        cli.auto_pull,
     )?;
 
     match cli.command {
@@ -1065,6 +1129,48 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Start { sandbox_id, owner } => {
+            let owner = resolve_owner(owner)?;
+            let record = engine.start(&sandbox_id, Some(&owner)).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({})", record.id, record.state);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Extend {
+            sandbox_id,
+            ttl_ms,
+            idle_timeout_ms,
+            no_idle_timeout,
+            touch,
+            owner,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let idle = if no_idle_timeout {
+                Some(None)
+            } else {
+                idle_timeout_ms.map(Some)
+            };
+            let record = engine
+                .update_lease(
+                    &sandbox_id,
+                    Some(&owner),
+                    fleet_engine::LeaseUpdate {
+                        ttl_ms,
+                        idle_timeout_ms: idle,
+                        touch,
+                    },
+                )
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&record)?);
+            } else {
+                println!("{} ({})", record.id, record.state);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Stop { sandbox_id, owner } => {
             let owner = resolve_owner(owner)?;
             let record = engine.stop(&sandbox_id, Some(&owner)).await?;
@@ -1124,6 +1230,7 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             cwd,
             env_vars,
             allow_hosts,
+            allow_all_egress,
             secrets,
             timeout_ms,
             cmd,
@@ -1150,7 +1257,10 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     "--secret requires at least one --allow-host to enable mediated egress".into(),
                 );
             }
-            if !allow_hosts.is_empty() {
+            if allow_all_egress {
+                config.egress = EgressPolicy::Unrestricted;
+                validate_exec_env_against_network(&env_vars, &secrets)?;
+            } else if !allow_hosts.is_empty() {
                 config.egress = EgressPolicy::Allowlist { hosts: allow_hosts };
                 validate_exec_env_against_network(&env_vars, &secrets)?;
             }
@@ -1235,6 +1345,27 @@ fn build_vm_driver(
     })
 }
 
+fn parse_operator_net(
+    cidrs: &[String],
+    ports: &[u16],
+) -> Result<OperatorNetPolicy, Box<dyn std::error::Error>> {
+    let mut allowed_cidrs = Vec::with_capacity(cidrs.len());
+    for raw in cidrs {
+        allowed_cidrs.push(
+            raw.parse::<IpCidr>()
+                .map_err(|err| format!("invalid --allow-egress-cidr '{raw}': {err}"))?,
+        );
+    }
+    if ports.contains(&0) {
+        return Err("--allow-connect-port must not be 0".into());
+    }
+    Ok(OperatorNetPolicy {
+        allowed_cidrs,
+        extra_connect_ports: ports.to_vec(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_engine(
     driver: CliDriver,
     data_dir: &std::path::Path,
@@ -1243,14 +1374,19 @@ fn build_engine(
     run_dir: Option<PathBuf>,
     fc: FirecrackerCliOpts,
     vault: SecretVault,
+    operator_net: OperatorNetPolicy,
+    auto_pull: bool,
 ) -> Result<FleetEngine, CoreError> {
     let vm_driver = build_vm_driver(driver, shim_bin, agent_bin, run_dir, fc)?;
     let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
-    let network = Arc::new(HostNetworkDriver::new(vault, data_dir.join("certs")));
+    let network = Arc::new(
+        HostNetworkDriver::new(vault, data_dir.join("certs")).with_operator_policy(operator_net),
+    );
     Ok(
         FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
-            .with_network(network),
+            .with_network(network)
+            .with_auto_pull_images(auto_pull),
     )
 }
 

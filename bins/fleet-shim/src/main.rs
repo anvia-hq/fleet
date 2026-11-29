@@ -135,6 +135,11 @@ struct Args {
     #[arg(long)]
     restore_rootfs: Option<PathBuf>,
 
+    /// Per-sandbox writable ext4 image that outlives this VM (`--driver firecracker`, cold boot):
+    /// reused when it exists, otherwise seeded from `--rootfs`.
+    #[arg(long)]
+    persistent_rootfs: Option<PathBuf>,
+
     /// Ephemeral host CA certificate PEM pushed to guest `/etc/fleet/ca.pem` (`--driver firecracker`).
     #[arg(long)]
     ca_cert: Option<PathBuf>,
@@ -347,6 +352,7 @@ async fn run_firecracker_shim(
         restore_state: args.restore_state,
         restore_mem: args.restore_mem,
         restore_rootfs: args.restore_rootfs,
+        persistent_rootfs: args.persistent_rootfs,
     })
     .await?;
 

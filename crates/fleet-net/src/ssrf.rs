@@ -5,6 +5,7 @@ use thiserror::Error;
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, timeout_at};
 
+use fleet_core::OperatorNetPolicy;
 pub use fleet_core::is_blocked_ip;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,8 +26,15 @@ pub enum ConnectError {
 /// private / metadata / NAT64 / tunneling IP, and connects directly to a validated
 /// `SocketAddr` within a single overall deadline (eliminating DNS rebinding and
 /// multi-record timeout amplification).
-pub async fn resolve_and_connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
-    resolve_and_connect_inner(host, port, false).await
+///
+/// `operator` carries the operator's explicit exceptions (ADR 0009); with the default policy every
+/// hardened range stays blocked.
+pub async fn resolve_and_connect(
+    host: &str,
+    port: u16,
+    operator: &OperatorNetPolicy,
+) -> Result<TcpStream, ConnectError> {
+    resolve_and_connect_inner(host, port, false, operator).await
 }
 
 #[cfg(test)]
@@ -34,14 +42,16 @@ pub(crate) async fn resolve_and_connect_for_tests(
     host: &str,
     port: u16,
     allow_blocked: bool,
+    operator: &OperatorNetPolicy,
 ) -> Result<TcpStream, ConnectError> {
-    resolve_and_connect_inner(host, port, allow_blocked).await
+    resolve_and_connect_inner(host, port, allow_blocked, operator).await
 }
 
 async fn resolve_and_connect_inner(
     host: &str,
     port: u16,
     allow_blocked: bool,
+    operator: &OperatorNetPolicy,
 ) -> Result<TcpStream, ConnectError> {
     if port == 0 {
         return Err(ConnectError::Blocked(
@@ -64,7 +74,7 @@ async fn resolve_and_connect_inner(
 
     if !allow_blocked {
         for addr in &addrs {
-            if is_blocked_ip(addr.ip()) {
+            if !operator.permits_ip(addr.ip()) {
                 return Err(ConnectError::Blocked(format!(
                     "blocked SSRF connection to '{host}' (resolved to disallowed address {})",
                     addr.ip()
@@ -129,10 +139,36 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_and_connect_blocks_loopback_and_port_zero() {
-        let err = resolve_and_connect("127.0.0.1", 80).await;
+        let none = OperatorNetPolicy::default();
+        let err = resolve_and_connect("127.0.0.1", 80, &none).await;
         assert!(matches!(err, Err(ConnectError::Blocked(_))));
 
-        let port0 = resolve_and_connect("1.1.1.1", 0).await;
+        let port0 = resolve_and_connect("1.1.1.1", 0, &none).await;
         assert!(matches!(port0, Err(ConnectError::Blocked(_))));
+    }
+
+    #[tokio::test]
+    async fn operator_cidr_unblocks_only_the_listed_loopback_host()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let allowed = OperatorNetPolicy {
+            allowed_cidrs: vec!["127.0.0.1".parse()?],
+            extra_connect_ports: vec![],
+        };
+        assert!(
+            resolve_and_connect("127.0.0.1", port, &allowed)
+                .await
+                .is_ok()
+        );
+        let other = OperatorNetPolicy {
+            allowed_cidrs: vec!["10.0.0.0/8".parse()?],
+            extra_connect_ports: vec![],
+        };
+        assert!(matches!(
+            resolve_and_connect("127.0.0.1", port, &other).await,
+            Err(ConnectError::Blocked(_))
+        ));
+        Ok(())
     }
 }

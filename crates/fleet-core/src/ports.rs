@@ -129,8 +129,12 @@ pub trait StorageDriver: Send + Sync {
         snapshot_id: &SnapshotId,
     ) -> Result<SnapshotDiskOutcome, CoreError>;
 
-    async fn snapshot_workspace_path(
+    /// Gives a sandbox forked from `snapshot_id` its own CoW copy of the snapshot's workspace to
+    /// diff and export against, so deleting the snapshot later cannot break those operations.
+    /// Returns `None` when the snapshot has no workspace.
+    async fn anchor_snapshot_workspace(
         &self,
+        sandbox_id: &SandboxId,
         snapshot_id: &SnapshotId,
     ) -> Result<Option<String>, CoreError>;
 
@@ -180,6 +184,11 @@ pub trait StorageDriver: Send + Sync {
     ) -> Result<Vec<FsEntry>, CoreError>;
 
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError>;
+
+    /// Path of the sandbox's writable block-device image that outlives `stop` (removed only by
+    /// `cleanup_sandbox`). A restored Tier 3 disk wins over a fresh image. The file may not exist
+    /// yet: the VMM seeds it from its base image on first boot.
+    fn persistent_disk_path(&self, sandbox_id: &SandboxId) -> String;
 }
 
 /// Persistence port for immutable snapshot metadata and parent-child lineage.
@@ -191,7 +200,9 @@ pub trait SnapshotStore: Send + Sync {
 
     async fn list_snapshots(&self, owner: Option<&OwnerId>) -> Result<Vec<Snapshot>, CoreError>;
 
-    /// Removes a snapshot atomically; returns `CoreError::SnapshotHasChildren` if any child references it.
+    /// Removes a snapshot atomically. Disk snapshots are independent copies, so forks and child
+    /// snapshots only lose their lineage link; the one exception is a snapshot with memory state
+    /// that a live VM still maps, which returns `CoreError::SnapshotInUse`.
     async fn remove_snapshot(&self, id: &SnapshotId) -> Result<Option<Snapshot>, CoreError>;
 }
 

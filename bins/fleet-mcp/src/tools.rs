@@ -64,7 +64,7 @@ fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "sandbox_create",
             description: "Create and start an isolated microVM sandbox. Network egress is disabled unless \
-                `egress_hosts` is set. Secrets are referenced by host environment variable name only; \
+                `egress_hosts` is set (or `egress_unrestricted`, if the operator enabled it). Secrets are referenced by host environment variable name only; \
                 the guest receives opaque placeholders and real values are injected by the host proxy \
                 for the listed hosts.",
             schema: json!({
@@ -75,6 +75,7 @@ fn catalog() -> Vec<ToolSpec> {
                     "workspace_path": { "type": "string", "description": "Host directory (inside the server's workspace root) to fork copy-on-write into /workspace." },
                     "workspace_mount": { "type": "string", "enum": ["cow_fork", "read_only", "explicit_read_write"], "description": "Workspace mount mode; defaults to cow_fork. explicit_read_write is refused unless the operator enabled it." },
                     "egress_hosts": { "type": "array", "items": { "type": "string" }, "description": "Allowlisted egress hosts (hostname, IP, or *.domain). Omit to disable networking." },
+                    "egress_unrestricted": { "type": "boolean", "description": "Allow any public host through the host proxy, on any port. Refused unless the operator enabled it; cannot be combined with secrets or egress_hosts." },
                     "secrets": {
                         "type": "array",
                         "description": "Host secrets to bind. Requires egress_hosts and an operator-allowlisted env var.",
@@ -196,6 +197,35 @@ fn catalog() -> Vec<ToolSpec> {
             destructive: false,
         },
         ToolSpec {
+            name: "sandbox_start",
+            description: "Start a stopped sandbox from its preserved disk and workspace. Grants a fresh TTL window. Not available for sandboxes created with secrets.",
+            schema: json!({
+                "type": "object",
+                "properties": { "sandbox_id": sandbox_id.clone() },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ToolSpec {
+            name: "sandbox_extend",
+            description: "Extend a sandbox's lease: set a new TTL measured from now, change or disable the idle timeout (idle_timeout_ms: null), and/or send a heartbeat (touch). Provide at least one.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "sandbox_id": sandbox_id.clone(),
+                    "ttl_ms": { "type": "integer", "minimum": 1, "description": "New TTL measured from now." },
+                    "idle_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "description": "New idle timeout, or null to disable idle reaping." },
+                    "touch": { "type": "boolean", "description": "Record activity now (heartbeat)." }
+                },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+        },
+        ToolSpec {
             name: "sandbox_destroy",
             description: "Permanently destroy a sandbox and its workspace fork.",
             schema: json!({
@@ -241,7 +271,11 @@ fn catalog() -> Vec<ToolSpec> {
                     "require_memory": { "type": "boolean", "description": "Fail instead of falling back to a disk-only fork." },
                     "ttl_ms": { "type": "integer", "minimum": 1 },
                     "idle_timeout_ms": { "type": "integer", "minimum": 1 },
-                    "limits": limits
+                    "limits": limits,
+                    "egress_hosts": { "type": "array", "items": { "type": "string" }, "description": "Allowlisted egress hosts for the fork. Omit to disable networking." },
+                    "egress_unrestricted": { "type": "boolean", "description": "Allow any public host. Refused unless the operator enabled it; cannot be combined with secrets or egress_hosts." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "secrets": { "type": "array", "description": "Host secrets to bind (requires egress_hosts).", "items": { "type": "object", "properties": { "env_var": { "type": "string" }, "allowed_hosts": { "type": "array", "items": { "type": "string" } } }, "required": ["env_var", "allowed_hosts"], "additionalProperties": false } }
                 },
                 "required": ["snapshot_id"],
                 "additionalProperties": false
@@ -303,6 +337,7 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "workspace_path",
                     "workspace_mount",
                     "egress_hosts",
+                    "egress_unrestricted",
                     "secrets",
                     "env",
                     "ttl_ms",
@@ -326,11 +361,8 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
             if let Some(mode) = args.get("workspace_mount") {
                 body.insert("workspace_mount".into(), mode.clone());
             }
-            if let Some(hosts) = args.get("egress_hosts") {
-                body.insert(
-                    "egress".into(),
-                    json!({ "mode": "allowlist", "hosts": hosts }),
-                );
+            if let Some(egress) = egress_policy(args)? {
+                body.insert("egress".into(), egress);
             }
             if let Some(Value::String(id)) = body.get("id") {
                 SandboxId::new(id.as_str()).map_err(invalid)?;
@@ -394,6 +426,28 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                 json!({}),
             )
         }
+        "sandbox_start" => {
+            only_keys(args, &["sandbox_id"])?;
+            post(
+                &format!("/v1/sandboxes/{}/start", sandbox_id(args)?),
+                json!({}),
+            )
+        }
+        "sandbox_extend" => {
+            only_keys(args, &["sandbox_id", "ttl_ms", "idle_timeout_ms", "touch"])?;
+            let id = sandbox_id(args)?;
+            let body = pick(args, &["ttl_ms", "idle_timeout_ms", "touch"]);
+            if body.is_empty() {
+                return Err(ToolError::InvalidArguments(
+                    "provide at least one of ttl_ms, idle_timeout_ms, touch".into(),
+                ));
+            }
+            Ok(RouterCall {
+                method: Method::PATCH,
+                path: format!("/v1/sandboxes/{id}"),
+                body: Some(Value::Object(body)),
+            })
+        }
         "sandbox_destroy" => {
             only_keys(args, &["sandbox_id", "force"])?;
             let id = sandbox_id(args)?;
@@ -430,10 +484,14 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "ttl_ms",
                     "idle_timeout_ms",
                     "limits",
+                    "egress_hosts",
+                    "egress_unrestricted",
+                    "env",
+                    "secrets",
                 ],
             )?;
             let snap = snapshot_id(args)?;
-            let body = pick(
+            let mut body = pick(
                 args,
                 &[
                     "id",
@@ -441,8 +499,13 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
                     "ttl_ms",
                     "idle_timeout_ms",
                     "limits",
+                    "env",
+                    "secrets",
                 ],
             );
+            if let Some(egress) = egress_policy(args)? {
+                body.insert("egress".into(), egress);
+            }
             if let Some(Value::String(id)) = body.get("id") {
                 SandboxId::new(id.as_str()).map_err(invalid)?;
             }
@@ -458,6 +521,22 @@ pub fn build_call(name: &str, args: &Map<String, Value>) -> Result<RouterCall, T
         }
         other => Err(ToolError::UnknownTool(other.to_string())),
     }
+}
+
+/// Maps `egress_unrestricted` / `egress_hosts` to the API's `egress` policy object.
+fn egress_policy(args: &Map<String, Value>) -> Result<Option<Value>, ToolError> {
+    let unrestricted = opt_bool(args, "egress_unrestricted")?.unwrap_or(false);
+    if unrestricted && args.contains_key("egress_hosts") {
+        return Err(ToolError::InvalidArguments(
+            "egress_unrestricted cannot be combined with egress_hosts".into(),
+        ));
+    }
+    if unrestricted {
+        return Ok(Some(json!({ "mode": "unrestricted" })));
+    }
+    Ok(args
+        .get("egress_hosts")
+        .map(|hosts| json!({ "mode": "allowlist", "hosts": hosts })))
 }
 
 fn post(path: &str, body: Value) -> Result<RouterCall, ToolError> {
@@ -585,6 +664,11 @@ mod tests {
                 json!({ "sandbox_id": "sbx-a", "out_dir": "out" }),
             ),
             ("sandbox_stop", json!({ "sandbox_id": "sbx-a" })),
+            ("sandbox_start", json!({ "sandbox_id": "sbx-a" })),
+            (
+                "sandbox_extend",
+                json!({ "sandbox_id": "sbx-a", "idle_timeout_ms": null }),
+            ),
             ("sandbox_destroy", json!({ "sandbox_id": "sbx-a" })),
             ("snapshot_create", json!({ "sandbox_id": "sbx-a" })),
             ("snapshot_list", json!({})),

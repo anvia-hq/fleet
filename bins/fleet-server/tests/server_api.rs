@@ -36,6 +36,13 @@ fn build_harness() -> Result<TestHarness, Box<dyn std::error::Error>> {
 }
 
 fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std::error::Error>> {
+    build_harness_with(enable_docs, |_| {})
+}
+
+fn build_harness_with(
+    enable_docs: bool,
+    tweak: impl FnOnce(&mut ServerConfig),
+) -> Result<TestHarness, Box<dyn std::error::Error>> {
     let tmp = TempDir(
         std::env::temp_dir().join(format!("fleet-srv-test-{}", uuid::Uuid::new_v4().simple())),
     );
@@ -49,6 +56,7 @@ fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std
     let vault = SecretVault::new();
     let store = Arc::new(SqliteSandboxStore::open(tmp.0.join("state.db"))?);
     let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+    storage.install_empty_image("alpine:3.20")?;
     let network = Arc::new(HostNetworkDriver::new(vault.clone(), tmp.0.join("certs")));
     let engine = Arc::new(
         FleetEngine::with_storage(
@@ -60,18 +68,20 @@ fn build_harness_with_docs(enable_docs: bool) -> Result<TestHarness, Box<dyn std
         .with_network(network),
     );
 
-    let state = Arc::new(
-        ServerState::new(ServerConfig {
-            engine,
-            vault: vault.clone(),
-            api_token: Some(TEST_TOKEN.into()),
-            allowed_secret_envs: vec![],
-            workspace_root: ws_root.clone(),
-            allow_explicit_rw_mounts: false,
-            enable_docs,
-        })?
-        .with_host_secret("OPENAI_API_KEY", RAW_SECRET),
-    );
+    let mut config = ServerConfig {
+        engine,
+        vault: vault.clone(),
+        api_token: Some(TEST_TOKEN.into()),
+        allowed_secret_envs: vec![],
+        workspace_root: ws_root.clone(),
+        allow_unrestricted_egress: false,
+        default_image: "alpine:3.20".into(),
+        default_owner: None,
+        allow_explicit_rw_mounts: false,
+        enable_docs,
+    };
+    tweak(&mut config);
+    let state = Arc::new(ServerState::new(config)?.with_host_secret("OPENAI_API_KEY", RAW_SECRET));
 
     Ok(TestHarness {
         _tmp: tmp,
@@ -672,17 +682,37 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     .await?;
     assert_eq!(fork_st, StatusCode::CREATED);
 
-    // Deleting snapshot while fork references it returns 409 Conflict.
-    let (del_in_use, _, _) = send(
+    // Disk snapshots are independent copies: deleting one succeeds even while a fork references it.
+    let (tmp_snap, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/sbx-life-1/snapshots",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "snap-srv-tmp" })),
+    )
+    .await?;
+    assert_eq!(tmp_snap, StatusCode::CREATED);
+    let (tmp_fork, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/snapshots/snap-srv-tmp/fork",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "sbx-life-tmp-fork" })),
+    )
+    .await?;
+    assert_eq!(tmp_fork, StatusCode::CREATED);
+    let (del_independent, _, _) = send(
         &h.app,
         Method::DELETE,
-        "/v1/snapshots/snap-srv-1",
+        "/v1/snapshots/snap-srv-tmp",
         Some(TEST_TOKEN),
         Some("alice"),
         None,
     )
     .await?;
-    assert_eq!(del_in_use, StatusCode::CONFLICT);
+    assert_eq!(del_independent, StatusCode::OK);
 
     // Live memory snapshot requested on non-memory-capable driver must return 501 Not Implemented.
     let (mem_snap_501, _, _) = send(
@@ -708,7 +738,7 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     .await?;
     assert_eq!(fork_req_mem_400, StatusCode::BAD_REQUEST);
 
-    for id in ["sbx-life-fork", "sbx-life-1"] {
+    for id in ["sbx-life-tmp-fork", "sbx-life-fork", "sbx-life-1"] {
         let (rm_st, _, _) = send(
             &h.app,
             Method::DELETE,
@@ -1082,5 +1112,399 @@ async fn openapi_spec_and_scalar_docs_serve_valid_schema_and_respect_toggle()
     assert_eq!(s1, StatusCode::NOT_FOUND);
     assert_eq!(s2, StatusCode::NOT_FOUND);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrestricted_egress_needs_the_operator_flag_and_never_mixes_with_secrets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let denied = build_harness()?;
+    let (status, _, body) = send(
+        &denied.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "open-1", "egress": { "mode": "unrestricted" } })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("allow-unrestricted-egress"));
+
+    let allowed = build_harness_with(true, |cfg| cfg.allow_unrestricted_egress = true)?;
+    let (status, _, body) = send(
+        &allowed.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "open-1", "egress": { "mode": "unrestricted" } })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, _, body) = send(
+        &allowed.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({
+            "id": "open-2",
+            "egress": { "mode": "unrestricted" },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(!body.contains(RAW_SECRET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopped_sandboxes_restart_and_leases_can_be_extended_over_http()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, owner: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some(owner), body).await }
+    };
+
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes",
+        "alice",
+        Some(json!({ "id": "lease-1", "ttl_ms": 60000, "idle_timeout_ms": 30000 })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Heartbeat plus TTL extension, then disable idle reaping with an explicit null.
+    let (status, _, body) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "alice",
+        Some(json!({ "ttl_ms": 3600000, "touch": true })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec: Value = serde_json::from_str(&body)?;
+    assert!(rec["ttl_ms"].as_u64().unwrap_or(0) >= 3_600_000);
+    assert_eq!(rec["idle_timeout_ms"], 30000);
+
+    let (status, _, body) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "alice",
+        Some(json!({ "idle_timeout_ms": null })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec: Value = serde_json::from_str(&body)?;
+    assert!(rec["idle_timeout_ms"].is_null());
+
+    // Empty, zero, unknown-field, and cross-owner updates are rejected.
+    for bad in [json!({}), json!({ "ttl_ms": 0 }), json!({ "nope": 1 })] {
+        let (status, _, body) =
+            call(Method::PATCH, "/v1/sandboxes/lease-1", "alice", Some(bad)).await?;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{status} {body}"
+        );
+    }
+    let (status, _, _) = call(
+        Method::PATCH,
+        "/v1/sandboxes/lease-1",
+        "mallory",
+        Some(json!({ "touch": true })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Stop, then start again: the sandbox is back to running; starting twice is a no-op.
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/stop", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) =
+        call(Method::POST, "/v1/sandboxes/lease-1/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body)?["state"], "running");
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/lease-1/start", "mallory", None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(Method::POST, "/v1/sandboxes/nope/start", "alice", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandboxes_created_with_secrets_cannot_be_restarted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({
+            "id": "secret-restart",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/secret-restart/stop",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/secret-restart/start",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("secret bindings"));
+    assert!(!body.contains(RAW_SECRET));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forks_accept_egress_env_and_secrets_with_the_same_rules_as_create()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some("alice"), body).await }
+    };
+
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes",
+        Some(json!({ "id": "fork-src" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/sandboxes/fork-src/snapshots",
+        Some(json!({ "id": "fork-snap" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // A fork may boot with an allowlist, extra env, and a secret; the real value never appears.
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/snapshots/fork-snap/fork",
+        Some(json!({
+            "id": "fork-net",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "env": { "FEATURE": "on" },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(!body.contains(RAW_SECRET));
+
+    // The same guards as create: reserved env, secrets without an allowlist, unlisted secret
+    // names, and unrestricted egress without the operator flag.
+    for (bad, expected) in [
+        (
+            json!({ "egress": { "mode": "allowlist", "hosts": ["a.example.com"] }, "env": { "HTTP_PROXY": "x" } }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({
+                "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+                "secrets": [{ "env_var": "FLEET_API_TOKEN", "allowed_hosts": ["api.openai.com"] }]
+            }),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({ "egress": { "mode": "unrestricted" } }),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, _, body) =
+            call(Method::POST, "/v1/snapshots/fork-snap/fork", Some(bad)).await?;
+        assert_eq!(status, expected, "{body}");
+        assert!(!body.contains(RAW_SECRET));
+    }
+
+    // A fork whose ID collides must not wipe the live fork's secret.
+    let (status, _, _) = call(
+        Method::POST,
+        "/v1/snapshots/fork-snap/fork",
+        Some(json!({
+            "id": "fork-net",
+            "egress": { "mode": "allowlist", "hosts": ["api.openai.com"] },
+            "secrets": [{ "env_var": "OPENAI_API_KEY", "allowed_hosts": ["api.openai.com"] }]
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disk_snapshots_can_be_deleted_while_forks_and_children_exist()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let call = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = h.app.clone();
+        async move { send(&app, method, uri, Some(TEST_TOKEN), Some("alice"), body).await }
+    };
+    call(
+        Method::POST,
+        "/v1/sandboxes",
+        Some(json!({ "id": "del-src" })),
+    )
+    .await?;
+    call(
+        Method::POST,
+        "/v1/sandboxes/del-src/snapshots",
+        Some(json!({ "id": "del-snap" })),
+    )
+    .await?;
+    let (status, _, body) = call(
+        Method::POST,
+        "/v1/snapshots/del-snap/fork",
+        Some(json!({ "id": "del-fork" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, _, body) = call(Method::DELETE, "/v1/snapshots/del-snap", None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The fork keeps running and has simply lost its lineage link.
+    let (status, _, body) = call(Method::GET, "/v1/sandboxes/del-fork", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let fork: Value = serde_json::from_str(&body)?;
+    assert_eq!(fork["state"], "running");
+    assert!(fork.get("parent_snapshot").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpulled_images_fail_closed_with_404_and_the_default_image_is_configurable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness_with(true, |cfg| {
+        cfg.default_image = "registry.invalid/team/dev:1".into()
+    })?;
+    let create = |body: Value| {
+        let app = h.app.clone();
+        async move {
+            send(
+                &app,
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TEST_TOKEN),
+                Some("alice"),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // Omitting `image` uses the operator's default, which was never pulled: 404, not an empty VM.
+    let (status, _, body) = create(json!({ "id": "img-default" })).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let err: Value = serde_json::from_str(&body)?;
+    assert_eq!(err["code"], "image_not_found");
+    assert!(body.contains("registry.invalid/team/dev:1"));
+
+    // An explicit image that exists locally overrides the default and works; the failed attempt
+    // left nothing behind, so the same ID is free.
+    let (status, _, body) = create(json!({ "id": "img-default", "image": "alpine:3.20" })).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_owner_fills_a_missing_header_but_never_overrides_an_explicit_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness_with(true, |cfg| {
+        cfg.default_owner = fleet_proto::OwnerId::new("solo").ok();
+    })?;
+
+    // No header: the authenticated request becomes the default owner for create, get, and list.
+    let (status, _, body) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        None,
+        Some(json!({ "id": "solo-1" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body)?["owner_id"], "solo");
+    let (status, _, _) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes/solo-1",
+        Some(TEST_TOKEN),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // An explicit header still wins, so other owners stay isolated from the default owner.
+    let (status, _, _) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes/solo-1",
+        Some(TEST_TOKEN),
+        Some("mallory"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = send(
+        &h.app,
+        Method::GET,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("mallory"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body)?, json!([]));
+
+    // Without the Bearer token there is no fallback at all (the request is unauthorized), and a
+    // server without a default owner still demands the header.
+    let (status, _, _) = send(&h.app, Method::GET, "/v1/sandboxes", None, None, None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let strict = build_harness()?;
+    let (status, _, _) = send(
+        &strict.app,
+        Method::GET,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }

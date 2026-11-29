@@ -29,6 +29,8 @@ Always consult the relevant docs before making changes:
   - [0005: SQLite WAL metadata store and crash-recovery reconciler](./docs/decision/0005-sqlite-wal-state-and-reconciler.md)
   - [0006: Host-mediated egress proxy and placeholder-based secret injection](./docs/decision/0006-host-mediated-egress-and-secret-injection.md)
   - [0008: MCP stdio server as a thin adapter over the in-process `fleet-server` router](./docs/decision/0008-mcp-stdio-server-over-in-process-router.md)
+  - [0009: Opt-in unrestricted egress, long-lived tunnels, and operator internal allowlist](./docs/decision/0009-opt-in-egress-modes-and-operator-internal-allowlist.md)
+  - [0010: Restartable sandboxes, lease updates, independent snapshots, and fail-closed images](./docs/decision/0010-sandbox-provider-lifecycle-primitives.md)
 - **Engineering Rules — [`docs/rules/`](./docs/rules/README.md)**
   - [Architecture boundaries & crate DAG](./docs/rules/architecture-boundaries.md)
   - [Rust 2024, error handling, testing & Nix standards](./docs/rules/rust-and-quality.md)

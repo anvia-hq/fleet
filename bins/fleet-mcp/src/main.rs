@@ -70,6 +70,17 @@ struct Args {
     #[arg(long)]
     allow_explicit_rw_mounts: bool,
 
+    /// Image used when `sandbox_create`/create requests omit `image`.
+    #[arg(long, env = "FLEET_DEFAULT_IMAGE", default_value = "alpine:3.20")]
+    default_image: String,
+
+    /// Pull a missing image when a sandbox is created instead of failing with `image_not_found`.
+    #[arg(long, env = "FLEET_AUTO_PULL_IMAGES")]
+    auto_pull_images: bool,
+
+    #[command(flatten)]
+    network: fleet_server::bootstrap::NetworkArgs,
+
     /// Interval in seconds for background TTL/idle reaping (0 disables).
     #[arg(long, default_value_t = 30)]
     reap_interval_secs: u64,
@@ -104,6 +115,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         firecracker_initrd: args.firecracker_initrd,
         firecracker_rootfs: args.firecracker_rootfs,
         run_dir: args.run_dir,
+        operator_net: args.network.operator_policy()?,
+        auto_pull_images: args.auto_pull_images,
     })
     .await?;
     let engine = runtime.engine;
@@ -117,6 +130,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allowed_secret_envs: args.allow_secret_envs,
             workspace_root,
             allow_explicit_rw_mounts: args.allow_explicit_rw_mounts,
+            allow_unrestricted_egress: args.network.allow_unrestricted_egress,
+            default_image: args.default_image,
+            default_owner: None,
             enable_docs: false,
         })?
         .with_shutdown(shutdown_rx.clone()),

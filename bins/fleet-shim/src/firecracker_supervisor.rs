@@ -50,6 +50,7 @@ pub struct FirecrackerSupervisorConfig {
     pub restore_state: Option<PathBuf>,
     pub restore_mem: Option<PathBuf>,
     pub restore_rootfs: Option<PathBuf>,
+    pub persistent_rootfs: Option<PathBuf>,
 }
 
 pub struct RunningFirecrackerVm {
@@ -221,7 +222,12 @@ pub async fn start_firecracker_vm(
         link_private_restore_rootfs(restore_rootfs, &sandbox_rootfs).await
     } else {
         let base_rootfs = cfg.rootfs.as_deref().ok_or("missing --rootfs")?;
-        copy_private_file(base_rootfs, &sandbox_rootfs, false).await
+        stage_cold_boot_rootfs(
+            base_rootfs,
+            cfg.persistent_rootfs.as_deref(),
+            &sandbox_rootfs,
+        )
+        .await
     };
     if let Err(err) = stage_res {
         cleanup_firecracker_paths(
@@ -720,6 +726,38 @@ async fn prepare_private_workdir(dir: &Path) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Stages the disk for a cold boot at `dst` inside the private `vm_workdir`.
+///
+/// Without a persistent image the base image is copied (the VM disk is discarded on stop). With
+/// one, the base image only seeds it the first time; afterwards `dst` links to it, so writes
+/// survive `cleanup_firecracker_paths` and a later `start` boots the same disk.
+async fn stage_cold_boot_rootfs(
+    base: &Path,
+    persistent: Option<&Path>,
+    dst: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(persistent) = persistent else {
+        return copy_private_file(base, dst, false).await;
+    };
+    if tokio::fs::symlink_metadata(persistent).await.is_err() {
+        // Seed through a temp file and rename so a crash or full disk mid-copy can never leave a
+        // truncated image that every later start would boot.
+        let mut tmp_name = persistent.as_os_str().to_os_string();
+        tmp_name.push(".seeding");
+        let tmp = PathBuf::from(tmp_name);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        if let Err(err) = copy_private_file(base, &tmp, false).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, persistent).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
+    }
+    link_private_restore_rootfs(persistent, dst).await
+}
+
 async fn link_private_restore_rootfs(
     src: &Path,
     dst: &Path,
@@ -987,6 +1025,72 @@ mod tests {
                 "PATCH /vm Resumed",
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persistent_rootfs_is_seeded_once_survives_cleanup_and_is_reused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!(
+            "fleet-fc-persist-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp.clone());
+
+        let base = tmp.join("base.ext4");
+        std::fs::write(&base, b"base-image")?;
+        let persistent = tmp.join("persistent.ext4");
+
+        // First boot seeds the persistent image from the base image and links the workdir to it.
+        let workdir_1 = tmp.join("vm1");
+        std::fs::create_dir_all(&workdir_1)?;
+        let dst_1 = workdir_1.join("rootfs.ext4");
+        stage_cold_boot_rootfs(&base, Some(&persistent), &dst_1).await?;
+        assert_eq!(std::fs::read(&persistent)?, b"base-image");
+
+        // The guest writes through the link, then the VM stops and its workdir is removed.
+        std::fs::write(&dst_1, b"guest-wrote-this")?;
+        std::fs::remove_dir_all(&workdir_1)?;
+        assert_eq!(std::fs::read(&persistent)?, b"guest-wrote-this");
+
+        // The next boot reuses the same disk instead of re-seeding it from the base image.
+        let workdir_2 = tmp.join("vm2");
+        std::fs::create_dir_all(&workdir_2)?;
+        let dst_2 = workdir_2.join("rootfs.ext4");
+        stage_cold_boot_rootfs(&base, Some(&persistent), &dst_2).await?;
+        assert_eq!(std::fs::read(&dst_2)?, b"guest-wrote-this");
+
+        // A failed seeding (missing base image) leaves neither a truncated image nor a temp file
+        // behind, so a later start cannot boot garbage.
+        let bad_persistent = tmp.join("never-seeded.ext4");
+        let dst_bad = tmp.join("bad.ext4");
+        assert!(
+            stage_cold_boot_rootfs(
+                &tmp.join("missing-base.ext4"),
+                Some(&bad_persistent),
+                &dst_bad
+            )
+            .await
+            .is_err()
+        );
+        assert!(!bad_persistent.exists());
+        assert!(!tmp.join("never-seeded.ext4.seeding").exists());
+
+        // Without a persistent image the base image is copied, never linked.
+        let dst_3 = tmp.join("plain.ext4");
+        stage_cold_boot_rootfs(&base, None, &dst_3).await?;
+        assert!(!std::fs::symlink_metadata(&dst_3)?.file_type().is_symlink());
+        assert_eq!(std::fs::read(&dst_3)?, b"base-image");
         Ok(())
     }
 
