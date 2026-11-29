@@ -77,3 +77,7 @@ fleet diff work --json
 fleet export work --out ./result --json
 fleet stop work && fleet rm work
 ```
+
+## Starter image
+
+`ghcr.io/anvia-hq/fleet-starter:latest` is a prebuilt Ubuntu 24.04 image with git, gh, Node, npm, pnpm, bun, Python, pip, uv, PHP, composer, rg, jq, curl, ffmpeg, and Playwright with Chromium (no Docker). Pull it with `fleet image pull`, create with at least `--mem 2048` for the browser, launch Chromium with `--no-sandbox`, and allowlist egress hosts for package installs. Details: `images/starter/README.md`.

@@ -78,6 +78,16 @@ fleet stop check && fleet rm check
 
 A real microVM prints a Linux kernel line.
 
+### A ready-made dev image
+
+Want git, `gh`, Node, pnpm, bun, Python, uv, PHP, ffmpeg, and Playwright with Chromium without
+installing anything? Use the [starter image](./images/starter/README.md):
+
+```sh
+fleet image pull ghcr.io/anvia-hq/fleet-starter:latest
+fleet create --id dev --image ghcr.io/anvia-hq/fleet-starter:latest --mem 2048
+```
+
 ### Other ways to install
 
 **Manual download.** Get `fleet-<version>-<platform>.tar.gz` (`darwin-arm64`, `linux-x86_64`, or `linux-aarch64`) and `SHA256SUMS` from the [Releases page](https://github.com/anvia-hq/fleet/releases), check the checksum (`shasum -a 256 -c` on macOS, `sha256sum -c` on Linux), extract it, and put its `bin/` directory on your `PATH`. Keep the files in `bin/` together: `fleet` finds `fleet-shim` next to itself, and with libkrun it finds the guest agent there too.
