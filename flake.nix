@@ -21,6 +21,10 @@
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # Build all workspace binaries: fleet, fleet-shim, fleet-server, fleet-agent.
+          cargoBuildFlags = [ "--workspace" ];
+          # Run pure deterministic unit tests inside the Nix sandbox; socket/network tests run via `cargo test --workspace`.
+          cargoTestFlags = [ "-p" "fleet-core" "-p" "fleet-proto" ];
         };
       });
 

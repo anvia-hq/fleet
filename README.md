@@ -16,7 +16,8 @@ crates/
 
 bins/
 ├── fleet-shim/     # Per-VM isolated supervisor process
-└── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json` & `--ndjson` ready)
+├── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json` & `--ndjson` ready)
+└── fleet-server/   # Thin Axum HTTP/SSE API server over fleet-engine with background reaper
 ```
 
 See [AGENTS.md](./AGENTS.md), [docs/products/](./docs/products/README.md), [docs/decision/](./docs/decision/README.md), and [docs/rules/](./docs/rules/README.md) for the full architecture and phased roadmap.
@@ -27,7 +28,7 @@ See [AGENTS.md](./AGENTS.md), [docs/products/](./docs/products/README.md), [docs
 # Enter reproducible dev shell (optional)
 nix develop
 
-# Build workspace binaries (fleet, fleet-shim, fleet-agent)
+# Build workspace binaries (fleet, fleet-shim, fleet-server, fleet-agent)
 cargo build --workspace
 
 # Inspect active driver capabilities and data directory (read-only)
@@ -52,6 +53,11 @@ cargo run -p fleet-cli -- diff demo --json
 cargo run -p fleet-cli -- stop demo --json && cargo run -p fleet-cli -- rm demo --json
 cargo run -p fleet-cli -- stop demo-fork --json && cargo run -p fleet-cli -- rm demo-fork --json
 cargo run -p fleet-cli -- snapshot rm snap1 --json
+# Start the HTTP/SSE API server (local-first; non-loopback binds require --api-token)
+FLEET_API_TOKEN="dev-token" cargo run -p fleet-server -- \
+  --bind 127.0.0.1:7777 \
+  --workspace-root . \
+  --allow-secret-env OPENAI_API_KEY
 ```
 
 ## Verification

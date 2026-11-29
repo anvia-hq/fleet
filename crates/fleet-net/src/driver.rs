@@ -127,6 +127,7 @@ impl NetworkDriver for HostNetworkDriver {
             let stale_ca = self.certs_dir.join(format!("{sandbox_id}-ca.pem"));
             let _ = tokio::fs::remove_file(stale_ca).await;
         }
+        let _ = self.vault.unregister_sandbox(sandbox_id);
         Ok(())
     }
 }

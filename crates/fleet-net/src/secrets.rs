@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use fleet_core::{CoreError, SecretBinding, SecretProvider};
+use fleet_proto::SandboxId;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -29,6 +30,18 @@ impl SecretValue {
     #[must_use]
     pub fn expose_bytes(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretValue {
+    fn from(value: &str) -> Self {
+        Self::new(value)
     }
 }
 
@@ -62,6 +75,7 @@ pub enum SecretPolicyError {
 
 #[derive(Debug, Clone)]
 struct VaultEntry {
+    owner_sandbox: Option<SandboxId>,
     binding: SecretBinding,
     value: SecretValue,
 }
@@ -79,19 +93,48 @@ impl SecretVault {
         Self::default()
     }
 
-    /// Registers a secret on the host and returns the safe `SecretBinding` (containing ONLY
-    /// the opaque placeholder) for injection into `SandboxConfig`.
-    /// Replaces any prior entry for the same `env_var` to keep lookups deterministic.
+    /// Registers a global (unscoped) secret on the host and returns its opaque `SecretBinding`.
+    /// Only replaces prior unscoped entries for the same `env_var` without evicting per-sandbox entries.
     pub fn register(
         &self,
         env_var: impl Into<String>,
-        raw_value: impl Into<String>,
+        raw_value: impl Into<SecretValue>,
         allowed_hosts: Vec<String>,
     ) -> Result<SecretBinding, CoreError> {
-        let env_var = env_var.into();
-        let raw_value = raw_value.into();
-        if raw_value.is_empty()
-            || raw_value.bytes().any(|b| {
+        self.register_inner(None, env_var.into(), raw_value.into(), allowed_hosts)
+    }
+
+    /// Registers a secret strictly scoped to `sandbox_id` so concurrent sandboxes (e.g., in
+    /// `fleet-server`) can bind the same `env_var` independently and have their secrets
+    /// zeroized and evicted automatically on `detach()`.
+    ///
+    /// Per-sandbox entries never evict existing entries for the same `(sandbox_id, env_var)`,
+    /// preventing colliding creation attempts from clobbering a live sandbox's secrets.
+    pub fn register_for_sandbox(
+        &self,
+        sandbox_id: &SandboxId,
+        env_var: impl Into<String>,
+        raw_value: impl Into<SecretValue>,
+        allowed_hosts: Vec<String>,
+    ) -> Result<SecretBinding, CoreError> {
+        self.register_inner(
+            Some(sandbox_id.clone()),
+            env_var.into(),
+            raw_value.into(),
+            allowed_hosts,
+        )
+    }
+
+    fn register_inner(
+        &self,
+        owner_sandbox: Option<SandboxId>,
+        env_var: String,
+        secret_value: SecretValue,
+        allowed_hosts: Vec<String>,
+    ) -> Result<SecretBinding, CoreError> {
+        let raw_bytes = secret_value.expose_bytes();
+        if raw_bytes.is_empty()
+            || raw_bytes.iter().any(|&b| {
                 b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f
             })
         {
@@ -112,12 +155,19 @@ impl SecretVault {
             .entries
             .write()
             .map_err(|_| CoreError::Network("secret vault lock poisoned".into()))?;
-        guard.retain(|_, entry| entry.binding.env_var != env_var);
+        // Only evict prior global entries on unscoped `register()`. Per-sandbox entries
+        // are keyed by fresh UUIDv4 placeholders and must never clobber a live sandbox.
+        if owner_sandbox.is_none() {
+            guard.retain(|_, entry| {
+                !(entry.owner_sandbox.is_none() && entry.binding.env_var == env_var)
+            });
+        }
         guard.insert(
             placeholder,
             VaultEntry {
+                owner_sandbox,
                 binding: binding.clone(),
-                value: SecretValue::new(raw_value),
+                value: secret_value,
             },
         );
         Ok(binding)
@@ -131,6 +181,17 @@ impl SecretVault {
             .map_err(|_| CoreError::Network("secret vault lock poisoned".into()))?;
         guard.remove(placeholder);
         Ok(())
+    }
+
+    /// Removes and zeroizes all secrets scoped to `sandbox_id`.
+    pub fn unregister_sandbox(&self, sandbox_id: &SandboxId) -> Result<usize, CoreError> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| CoreError::Network("secret vault lock poisoned".into()))?;
+        let before = guard.len();
+        guard.retain(|_, entry| entry.owner_sandbox.as_ref() != Some(sandbox_id));
+        Ok(before.saturating_sub(guard.len()))
     }
 
     /// Inspects an outbound HTTPS header value for any secret placeholder bound to this sandbox.
@@ -253,7 +314,7 @@ impl SecretVault {
         Ok(patterns)
     }
 
-    /// Returns the registered `SecretBinding` for a given `env_var` if present.
+    /// Returns the registered unscoped `SecretBinding` for a given `env_var` if present.
     pub fn binding_for_env(&self, env_var: &str) -> Result<Option<SecretBinding>, CoreError> {
         let guard = self
             .entries
@@ -261,7 +322,7 @@ impl SecretVault {
             .map_err(|_| CoreError::Network("secret vault lock poisoned".into()))?;
         Ok(guard
             .values()
-            .find(|entry| entry.binding.env_var == env_var)
+            .find(|entry| entry.owner_sandbox.is_none() && entry.binding.env_var == env_var)
             .map(|entry| entry.binding.clone()))
     }
 }
@@ -532,6 +593,53 @@ mod tests {
                 .register("BAD_NUL", "sk-val\0", vec!["api.openai.com".into()])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn per_sandbox_secret_scoping_isolates_concurrent_sandboxes_and_evicts_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let vault = SecretVault::new();
+        let sbx_a = SandboxId::new("sbx-a")?;
+        let sbx_b = SandboxId::new("sbx-b")?;
+
+        let bind_a = vault.register_for_sandbox(
+            &sbx_a,
+            "OPENAI_API_KEY",
+            "sk-secret-alpha",
+            vec!["api.openai.com".into()],
+        )?;
+        let bind_b = vault.register_for_sandbox(
+            &sbx_b,
+            "OPENAI_API_KEY",
+            "sk-secret-beta",
+            vec!["api.openai.com".into()],
+        )?;
+        assert_ne!(bind_a.placeholder, bind_b.placeholder);
+
+        let (sub_a, ok_a) = vault.inspect_and_substitute_header(
+            "api.openai.com",
+            &bind_a.placeholder,
+            std::slice::from_ref(&bind_a),
+        )?;
+        let (sub_b, ok_b) = vault.inspect_and_substitute_header(
+            "api.openai.com",
+            &bind_b.placeholder,
+            std::slice::from_ref(&bind_b),
+        )?;
+        assert!(ok_a && ok_b);
+        assert_eq!(sub_a, "sk-secret-alpha");
+        assert_eq!(sub_b, "sk-secret-beta");
+
+        assert_eq!(vault.unregister_sandbox(&sbx_a)?, 1);
+        // sbx_b must remain untouched when sbx_a is evicted.
+        let (sub_b2, ok_b2) = vault.inspect_and_substitute_header(
+            "api.openai.com",
+            &bind_b.placeholder,
+            std::slice::from_ref(&bind_b),
+        )?;
+        assert!(ok_b2);
+        assert_eq!(sub_b2, "sk-secret-beta");
         Ok(())
     }
 

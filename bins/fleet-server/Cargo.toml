@@ -1,0 +1,39 @@
+[package]
+name = "fleet-server"
+description = "Thin Axum HTTP/SSE adapter over fleet-engine for local and cloud coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "fleet_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fleet-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+fleet-core.workspace = true
+fleet-engine.workspace = true
+fleet-net.workspace = true
+fleet-proto.workspace = true
+fleet-storage.workspace = true
+fleet-vmm.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+
+[lints]
+workspace = true
