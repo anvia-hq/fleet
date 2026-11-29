@@ -183,7 +183,9 @@ main() {
 
   # Validate the destination before downloading anything.
   mkdir -p -- "${INSTALL_DIR}" 2>/dev/null || fail "cannot create ${INSTALL_DIR}"
-  [ -d "${INSTALL_DIR}" ] && [ -w "${INSTALL_DIR}" ] || fail "${INSTALL_DIR} is not a writable directory"
+  if [ ! -d "${INSTALL_DIR}" ] || [ ! -w "${INSTALL_DIR}" ]; then
+    fail "${INSTALL_DIR} is not a writable directory"
+  fi
   if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
     if [ -f "${BIN_DIR}/${MARKER}" ]; then
       bin_is_ours "${BIN_DIR}" ||
