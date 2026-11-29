@@ -47,8 +47,21 @@ fleet stop agent-1 && fleet rm agent-1
 | Interface | Use it for |
 | --- | --- |
 | **`fleet` CLI** | Humans and scripts. Every command supports `--json`, and streaming commands support `--ndjson`. |
+| **MCP server (`fleet-mcp`)** | Letting an AI agent create, run, snapshot, and review sandboxes as tools, over stdio with no daemon. |
 | **HTTP / SSE / WebSocket API** | Driving sandboxes from your own services. Ships with an OpenAPI 3.1 spec and interactive docs at `/docs`. |
 | **`fleet-engine` (Rust)** | Embedding the runtime directly in your own application. |
+
+## Use it from an AI agent
+
+Add the MCP server to any MCP client, for example Claude Code:
+
+```sh
+claude mcp add fleet -- fleet-mcp --workspace-root ~/projects
+```
+
+The agent gets tools such as `sandbox_create`, `sandbox_exec`, `fs_write`, `sandbox_diff`, and `snapshot_fork`. Host paths stay inside the workspace root, secrets must be allowlisted by you with `--allow-secret-env`, and the agent cannot pick its own owner identity.
+
+An agent skill that teaches any agent how to use fleet well lives in [`skill/`](./skill/SKILL.md).
 
 ## Platforms
 

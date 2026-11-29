@@ -19,7 +19,10 @@ crates/
 bins/
 ├── fleet-shim/     # Per-VM isolated supervisor process (`mock`, `libkrun`, `firecracker`)
 ├── fleet-cli/      # Thin CLI (`fleet`) over fleet-engine (`--json`, `--ndjson`, interactive `shell`)
-└── fleet-server/   # Thin Axum HTTP/SSE/WebSocket API server over fleet-engine with background reaper
+├── fleet-server/   # Thin Axum HTTP/SSE/WebSocket API server over fleet-engine with background reaper
+└── fleet-mcp/      # Thin MCP stdio server; dispatches tool calls through the in-process fleet-server router
+
+skill/              # Agent skill (SKILL.md + references) teaching agents to use fleet
 ```
 
 ## Setup
@@ -85,6 +88,23 @@ FLEET_API_TOKEN="dev-token" cargo run -p fleet-server -- \
   --workspace-root . \
   --allow-secret-env OPENAI_API_KEY
 ```
+
+## MCP Server
+
+`fleet-mcp` speaks MCP over stdio (see [ADR 0008](./docs/decision/0008-mcp-stdio-server-over-in-process-router.md)). It reuses the `fleet-server` router in-process, so path, secret, and owner policy live in one place.
+
+```sh
+# Smoke test with the mock driver: list tools over stdio
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | cargo run -q -p fleet-mcp -- --driver mock --data-dir "$(mktemp -d)"
+
+# Register with Claude Code (real backend)
+claude mcp add fleet -- ./target/debug/fleet-mcp --driver libkrun --workspace-root ~/projects
+```
+
+Never write to stdout from this binary except protocol messages; diagnostics go to stderr.
 
 ## Real MicroVM Backends
 
@@ -164,7 +184,8 @@ When changing native dependencies, guest cross-compilation targets, or packaging
 - `unsafe_code = "forbid"` by default; `unsafe` is allowed only in narrow FFI/syscall adapters with `// SAFETY:` comments.
 - No `.unwrap()` in non-test code.
 - `fleet-core` stays free of I/O; `fleet-cli` and `fleet-server` stay thin over `fleet-engine`.
-- Never boot a VMM inside the CLI or server process; always spawn `fleet-shim`.
+- Never boot a VMM inside the CLI, server, or MCP process; always spawn `fleet-shim`.
+- Keep `skill/` in sync when tool names, CLI flags, or limits change.
 - Record architecture changes as a new numbered ADR in `docs/decision/`.
 
 ## License

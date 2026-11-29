@@ -11,6 +11,7 @@ members = [
     "bins/fleet-shim",
     "bins/fleet-cli",
     "bins/fleet-server",
+    "bins/fleet-mcp",
 ]
 
 [workspace.package]

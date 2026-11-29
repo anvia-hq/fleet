@@ -1,26 +1,13 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
-use fleet_core::{CoreError, VmDriver};
-use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
-use fleet_net::{HostNetworkDriver, SecretVault};
+use clap::Parser;
+use fleet_server::bootstrap::{DriverKind, RuntimeOptions, build_runtime, spawn_reaper};
 use fleet_server::{ServerConfig, ServerState, build_router};
-use fleet_storage::LocalStorageDriver;
-use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver, resolve_agent_binary};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::{info, warn};
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ServerDriver {
-    Shim,
-    Libkrun,
-    Firecracker,
-    Mock,
-}
+use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,8 +21,8 @@ struct Args {
     bind: SocketAddr,
 
     /// VMM driver backend (`shim`, `libkrun`, `firecracker`, or `mock`).
-    #[arg(long, value_enum, default_value_t = ServerDriver::Shim, env = "FLEET_DRIVER")]
-    driver: ServerDriver,
+    #[arg(long, value_enum, default_value_t = DriverKind::Shim, env = "FLEET_DRIVER")]
+    driver: DriverKind,
 
     /// Data directory for SQLite WAL metadata, content-addressed storage, and ephemeral CAs.
     #[arg(long, env = "FLEET_HOME")]
@@ -124,77 +111,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let workspace_root = match args.workspace_root {
         Some(dir) => dir,
         None => std::env::current_dir()?,
     };
 
-    let vm_driver: Arc<dyn VmDriver> = match args.driver {
-        ServerDriver::Mock => Arc::new(MockVmDriver::new()),
-        ServerDriver::Shim => {
-            let binary = resolve_shim_binary(args.shim_bin)?;
-            let run_dir = args.run_dir.unwrap_or_else(default_run_dir);
-            Arc::new(ShimVmDriver::new(ShimDriverConfig::new(
-                binary, run_dir, "mock",
-            )))
-        }
-        ServerDriver::Libkrun => {
-            let binary = resolve_shim_binary(args.shim_bin)?;
-            let run_dir = args.run_dir.unwrap_or_else(default_run_dir);
-            let mut cfg = ShimDriverConfig::new(binary, run_dir, "libkrun");
-            if let Some(agent) = resolve_agent_binary(args.agent_bin) {
-                cfg = cfg.with_agent_binary(agent);
-            }
-            Arc::new(ShimVmDriver::new(cfg))
-        }
-        ServerDriver::Firecracker => {
-            let binary = resolve_shim_binary(args.shim_bin)?;
-            let run_dir = args.run_dir.unwrap_or_else(default_run_dir);
-            let cfg = ShimDriverConfig::new(binary, run_dir, "firecracker").with_firecracker(
-                args.firecracker_bin,
-                args.firecracker_kernel,
-                args.firecracker_initrd,
-                args.firecracker_rootfs,
-            );
-            Arc::new(ShimVmDriver::new(cfg))
-        }
-    };
+    let runtime = build_runtime(RuntimeOptions {
+        driver: args.driver,
+        data_dir: args.data_dir,
+        shim_bin: args.shim_bin,
+        agent_bin: args.agent_bin,
+        firecracker_bin: args.firecracker_bin,
+        firecracker_kernel: args.firecracker_kernel,
+        firecracker_initrd: args.firecracker_initrd,
+        firecracker_rootfs: args.firecracker_rootfs,
+        run_dir: args.run_dir,
+    })
+    .await?;
+    let engine = runtime.engine;
 
-    let vault = SecretVault::new();
-    let store = Arc::new(SqliteSandboxStore::open(data_dir.join("state.db"))?);
-    let storage = Arc::new(LocalStorageDriver::open(data_dir.join("store"))?);
-    let network = Arc::new(HostNetworkDriver::new(
-        vault.clone(),
-        data_dir.join("certs"),
-    ));
-    let engine = Arc::new(
-        FleetEngine::with_storage(vm_driver, store, storage, Arc::new(SystemClock))
-            .with_network(network),
-    );
-
-    // Run immediate startup crash-recovery reconciliation (ADR 0005).
-    match engine.reconcile(None).await {
-        Ok(report) => {
-            if !report.marked_failed.is_empty() || !report.reaped_expired.is_empty() {
-                info!(
-                    marked_failed = report.marked_failed.len(),
-                    reaped_expired = report.reaped_expired.len(),
-                    "startup reconciliation completed"
-                );
-            }
-        }
-        Err(err) => warn!(error = %err, "startup reconciliation failed"),
-    }
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let enable_docs = resolve_enable_docs(args.bind, args.enable_docs, args.no_docs);
 
     let state = Arc::new(
         ServerState::new(ServerConfig {
             engine: Arc::clone(&engine),
-            vault,
+            vault: runtime.vault,
             api_token,
             allowed_secret_envs: args.allow_secret_envs,
             workspace_root,
@@ -204,39 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_shutdown(shutdown_rx.clone()),
     );
 
-    let reaper_handle = if args.reap_interval_secs > 0 {
-        let engine_reap = Arc::clone(&engine);
-        let interval = Duration::from_secs(args.reap_interval_secs);
-        Some(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match engine_reap.reconcile(None).await {
-                            Ok(report) if !report.marked_failed.is_empty() || !report.reaped_expired.is_empty() => {
-                                info!(
-                                    marked_failed = report.marked_failed.len(),
-                                    reaped_expired = report.reaped_expired.len(),
-                                    "background reaper reconciled sandboxes"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => warn!(error = %err, "background reaper error"),
-                        }
-                    }
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    let reaper_handle = spawn_reaper(Arc::clone(&engine), args.reap_interval_secs, shutdown_rx);
 
     let app = build_router(state);
     let listener = TcpListener::bind(args.bind).await?;
@@ -288,72 +199,12 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
     let _ = shutdown_tx.send(true);
 }
 
-fn default_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("fleet");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".local/share/fleet");
-        }
-    }
-    PathBuf::from(format!("/tmp/fleet-server-data-{}", user_slug()))
-}
-
-fn default_run_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg.trim().is_empty() {
-            let candidate = PathBuf::from(xdg).join("fleet");
-            if candidate.as_os_str().len() <= 64 {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from(format!("/tmp/fleet-server-{}", user_slug()))
-}
-
-fn user_slug() -> String {
-    let raw = std::env::var("USER").unwrap_or_default();
-    let mapped: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = mapped.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-    let slug: String = trimmed.chars().take(24).collect();
-    if slug.is_empty() {
-        "local".to_string()
-    } else {
-        slug
-    }
-}
-
 fn resolve_enable_docs(bind: SocketAddr, enable_docs: Option<bool>, no_docs: bool) -> bool {
     if no_docs {
         false
     } else {
         enable_docs.unwrap_or_else(|| bind.ip().is_loopback())
     }
-}
-
-fn resolve_shim_binary(explicit: Option<PathBuf>) -> Result<PathBuf, CoreError> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    let current = std::env::current_exe()
-        .map_err(|err| CoreError::Driver(format!("unable to locate current executable: {err}")))?;
-    let sibling = current
-        .parent()
-        .map(|dir| dir.join("fleet-shim"))
-        .unwrap_or_else(|| PathBuf::from("fleet-shim"));
-    Ok(sibling)
 }
 
 #[cfg(test)]

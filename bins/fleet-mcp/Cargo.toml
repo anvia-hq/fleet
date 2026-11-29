@@ -1,0 +1,36 @@
+[package]
+name = "fleet-mcp"
+description = "Thin Model Context Protocol (stdio) adapter over fleet-engine for coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "fleet_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fleet-mcp"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+fleet-proto.workspace = true
+fleet-server = { path = "../fleet-server" }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync"] }
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+fleet-engine.workspace = true
+fleet-net.workspace = true
+fleet-storage.workspace = true
+fleet-vmm.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
