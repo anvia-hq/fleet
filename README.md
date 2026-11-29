@@ -20,70 +20,67 @@ Coding agents run untrusted code and hold real credentials. Running them directl
 
 ## Install
 
-### 1. Download a release
-
-Releases ship one archive per platform:
-
-| Platform | Archive | Backend in the archive |
-| --- | --- | --- |
-| macOS, Apple Silicon | `fleet-<version>-darwin-arm64.tar.gz` | `libkrun` (requires `brew install libkrun`) |
-| Linux x86_64 (KVM) | `fleet-<version>-linux-x86_64.tar.gz` | Firecracker |
-| Linux aarch64 (KVM) | `fleet-<version>-linux-aarch64.tar.gz` | Firecracker |
-
 ```sh
-VERSION=0.1.0
-PLATFORM=darwin-arm64   # or linux-x86_64, linux-aarch64
-BASE="https://github.com/anvia-hq/fleet/releases/download/v${VERSION}"
-
-curl -fsSLO "${BASE}/fleet-${VERSION}-${PLATFORM}.tar.gz"
-curl -fsSLO "${BASE}/SHA256SUMS"
-
-# Verify the checksum (use `sha256sum -c -` on Linux)
-grep "fleet-${VERSION}-${PLATFORM}.tar.gz" SHA256SUMS | shasum -a 256 -c -
-
-tar -xzf "fleet-${VERSION}-${PLATFORM}.tar.gz"
-mkdir -p ~/.local/fleet && cp -R "fleet-${VERSION}-${PLATFORM}/bin" ~/.local/fleet/
-export PATH="$HOME/.local/fleet/bin:$PATH"   # add this to your shell profile
+curl -fsSL https://raw.githubusercontent.com/anvia-hq/fleet/main/scripts/install.sh | sh
 ```
 
-Keep everything in `bin/` together. `fleet` looks for `fleet-shim` and the guest agent (`fleet-agent-linux-<arch>`) next to itself, so do not copy the `fleet` binary on its own. The archive contains `fleet` (CLI), `fleet-server` (HTTP API), `fleet-mcp` (MCP server), `fleet-shim`, and the guest agent.
-
-On macOS, if you downloaded the archive with a browser instead of `curl`, clear the quarantine flag once: `xattr -dr com.apple.quarantine ~/.local/fleet`.
-
-### 2. Pick the backend
-
-`fleet` uses a mock backend by default, which is for tests and does not boot a VM. Select a real backend before you use it:
+The installer detects your platform (macOS on Apple Silicon, Linux x86_64 or aarch64), downloads the latest release, verifies its SHA-256 checksum, and installs it to `~/.local/fleet/bin`. It prints the `PATH` line to add and any remaining setup. You can [read the script](./scripts/install.sh) first.
 
 ```sh
-# macOS (Apple Silicon)
-brew install libkrun
-export FLEET_DRIVER=libkrun
+# Pin a version or change the install location
+curl -fsSL https://raw.githubusercontent.com/anvia-hq/fleet/main/scripts/install.sh | FLEET_VERSION=0.1.0 FLEET_INSTALL_DIR=/opt/fleet sh
+```
 
-# Linux: needs /dev/kvm access, a Firecracker binary, an uncompressed kernel, and an ext4 rootfs
+### Set up a backend
+
+`fleet` defaults to a mock backend that does not boot VMs, so select a real one:
+
+**macOS (Apple Silicon)**
+
+```sh
+brew install libkrun
+export FLEET_DRIVER=libkrun     # add to your shell profile
+```
+
+**Linux (KVM)** uses Firecracker. You need read/write access to `/dev/kvm` (for example, membership in the `kvm` group), a [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) binary, an uncompressed Linux kernel (`vmlinux`), and an ext4 rootfs with the fleet guest agent inside. The installer ships the guest agent; build a rootfs from any unpacked Linux root filesystem with the script in this repo (needs `e2fsprogs`):
+
+```sh
+git clone https://github.com/anvia-hq/fleet && cd fleet
+./scripts/build-firecracker-rootfs.sh \
+  --rootfs-dir /path/to/unpacked-alpine-rootfs \
+  --agent-bin ~/.local/fleet/bin/fleet-agent-linux-x86_64 \
+  --output ~/rootfs.ext4          # use fleet-agent-linux-arm64 on aarch64
+
 export FLEET_DRIVER=firecracker
 export FLEET_FIRECRACKER_BIN=/usr/local/bin/firecracker
 export FLEET_FIRECRACKER_KERNEL=/path/to/vmlinux
-export FLEET_FIRECRACKER_ROOTFS=/path/to/rootfs.ext4
+export FLEET_FIRECRACKER_ROOTFS=~/rootfs.ext4
 ```
 
-On Linux the Firecracker kernel and rootfs are yours to supply; [DEVELOPMENT.md](./DEVELOPMENT.md#real-microvm-backends) shows how to build a rootfs with the guest agent injected. Linux with `libkrun` instead of Firecracker needs a source build (see below), because the release shim is built without it.
+Linux with `libkrun` instead of Firecracker needs a [source build](#install-from-source), because the release builds for Linux do not include it.
 
-### 3. Check that it works
+### Check that it works
 
 ```sh
+fleet info --json    # backend_abi.driver must not be "shim:mock"
+
 # macOS (libkrun)
 fleet image pull alpine:3.20
 fleet run --image alpine:3.20 -- uname -a
 
-# Linux (Firecracker uses the rootfs you configured above)
+# Linux (Firecracker uses the rootfs you configured)
 fleet create --id check --json
 fleet exec check -- uname -a
 fleet stop check && fleet rm check
 ```
 
-A real microVM prints a Linux kernel line. `fleet info --json` shows the active backend under `backend_abi.driver` (for example `shim:libkrun`); if it says `shim:mock`, `FLEET_DRIVER` is not set.
+A real microVM prints a Linux kernel line.
 
-### Build from source
+### Other ways to install
+
+**Manual download.** Get `fleet-<version>-<platform>.tar.gz` (`darwin-arm64`, `linux-x86_64`, or `linux-aarch64`) and `SHA256SUMS` from the [Releases page](https://github.com/anvia-hq/fleet/releases), check the checksum (`shasum -a 256 -c` on macOS, `sha256sum -c` on Linux), extract it, and put its `bin/` directory on your `PATH`. Keep the files in `bin/` together: `fleet` finds `fleet-shim` next to itself, and with libkrun it finds the guest agent there too.
+
+#### Install from source
 
 Requires Rust 1.85 or newer.
 
@@ -91,10 +88,10 @@ Requires Rust 1.85 or newer.
 cargo build --release -p fleet-cli -p fleet-shim -p fleet-server -p fleet-mcp
 ./scripts/build-guest-agent.sh            # static Linux guest agent (uses Docker on macOS)
 ./scripts/build-libkrun-macos.sh release  # macOS: libkrun-enabled, entitlement-signed fleet-shim
-./scripts/build-libkrun-linux.sh release  # Linux: libkrun-enabled fleet-shim
+./scripts/build-libkrun-linux.sh release  # Linux: libkrun-enabled fleet-shim (needs libkrun, libkrunfw)
 ```
 
-With Nix: `nix build` builds the workspace binaries, and `nix build .#fleet-agent-musl` builds the static guest agent on Linux. See [DEVELOPMENT.md](./DEVELOPMENT.md) for details.
+The binaries land in `target/release/` and run from there. With Nix, `nix build` builds the workspace binaries and `nix build .#fleet-agent-musl` builds the static guest agent on Linux. See [DEVELOPMENT.md](./DEVELOPMENT.md) for details.
 
 ## What it looks like
 
