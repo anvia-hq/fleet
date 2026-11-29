@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fleet_core::{
-    BackendAbiVersion, CoreError, DiskSnapshotRef, MemorySnapshotRef, SandboxRecord, SandboxSource,
-    SandboxState, Snapshot, SnapshotStore, StoredRuntimeConfig, VmHandle, WorkspaceMountMode,
+    BackendAbiVersion, CoreError, DiskSnapshotRef, EventKind, EventLog, MemorySnapshotRef,
+    NewEvent, SandboxEvent, SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotStore,
+    StoredRuntimeConfig, VmHandle, WorkspaceMountMode,
 };
 use fleet_proto::{OwnerId, SandboxId, SnapshotId, WorkspaceId};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
@@ -85,6 +86,22 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_parent ON snapshots(parent_id);
 const SCHEMA_V3: &str = r#"
 ALTER TABLE sandboxes ADD COLUMN config_json TEXT;
 "#;
+
+/// Forward-only v4 migration adding the append-only activity log (ADR 0012).
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_owner ON events(owner_id, id);
+"#;
+
+/// Most recent events kept; older rows are pruned on insert so the log cannot grow without bound.
+pub const MAX_STORED_EVENTS: i64 = 5_000;
 
 /// SQLite WAL-backed `SandboxStore` + `SnapshotStore` supporting concurrent CLI invocations
 /// and crash recovery (ADR 0005).
@@ -254,6 +271,17 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), CoreError> {
             params![now_ms],
         )
         .map_err(|err| CoreError::Storage(format!("failed recording schema v3: {err}")))?;
+    }
+
+    if current_version < 4 {
+        tx.execute_batch(SCHEMA_V4).map_err(|err| {
+            CoreError::Storage(format!("failed applying SQLite schema v4: {err}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (4, ?1)",
+            params![now_ms],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed recording schema v4: {err}")))?;
     }
 
     tx.commit()
@@ -1048,6 +1076,93 @@ impl SnapshotStore for SqliteSandboxStore {
     }
 }
 
+#[async_trait]
+impl EventLog for SqliteSandboxStore {
+    async fn record_event(&self, event: NewEvent) -> Result<(), CoreError> {
+        self.with_conn(move |conn| {
+            let at_ms = u64_to_i64(event.at_ms, "at_ms")?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("event tx failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO events (at_ms, owner_id, kind, subject, message)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    at_ms,
+                    event.owner_id.as_str(),
+                    event.kind.as_str(),
+                    event.subject,
+                    event.message
+                ],
+            )
+            .map_err(|e| CoreError::Storage(format!("insert event failed: {e}")))?;
+            tx.execute(
+                "DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?1",
+                params![MAX_STORED_EVENTS],
+            )
+            .map_err(|e| CoreError::Storage(format!("prune events failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| CoreError::Storage(format!("event commit failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_events(
+        &self,
+        owner: Option<&OwnerId>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SandboxEvent>, CoreError> {
+        let owner = owner.map(|o| o.as_str().to_string());
+        let limit = i64::try_from(limit)
+            .unwrap_or(MAX_STORED_EVENTS)
+            .min(MAX_STORED_EVENTS);
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, at_ms, owner_id, kind, subject, message FROM (
+                         SELECT id, at_ms, owner_id, kind, subject, message FROM events
+                         WHERE (?1 IS NULL OR owner_id = ?1) AND id > ?2
+                         ORDER BY id DESC LIMIT ?3
+                     ) ORDER BY id ASC",
+                )
+                .map_err(|e| CoreError::Storage(format!("prepare events query failed: {e}")))?;
+            let rows = stmt
+                .query_map(params![owner, after_id.unwrap_or(0), limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|e| CoreError::Storage(format!("events query failed: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, at_ms, owner_id, kind, subject, message) =
+                    row.map_err(|e| CoreError::Storage(format!("events row failed: {e}")))?;
+                // Skip rows written by a newer fleet with kinds this build does not know.
+                let Some(kind) = EventKind::parse(&kind) else {
+                    continue;
+                };
+                out.push(SandboxEvent {
+                    id,
+                    at_ms: i64_to_u64(at_ms, "at_ms")?,
+                    owner_id: OwnerId::new(owner_id)?,
+                    kind,
+                    subject,
+                    message,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1102,6 +1217,103 @@ mod tests {
             }),
             config: None,
         })
+    }
+
+    fn ev(at_ms: u64, owner: &str, kind: EventKind, subject: &str) -> Result<NewEvent, CoreError> {
+        Ok(NewEvent::new(
+            at_ms,
+            OwnerId::new(owner)?,
+            kind,
+            subject,
+            "m",
+        ))
+    }
+
+    #[tokio::test]
+    async fn events_persist_across_reopen_filter_by_owner_and_page_by_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir(std::env::temp_dir().join(format!("fleet-ev-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let db_path = dir.0.join("state.db");
+        {
+            let store = SqliteSandboxStore::open(&db_path)?;
+            store
+                .record_event(ev(10, "alice", EventKind::SandboxCreated, "a1")?)
+                .await?;
+            store
+                .record_event(ev(20, "bob", EventKind::SandboxFailed, "b1")?)
+                .await?;
+            store
+                .record_event(ev(30, "alice", EventKind::SandboxStopped, "a1")?)
+                .await?;
+        }
+        // A second process (reopen) sees what the first recorded.
+        let store = SqliteSandboxStore::open(&db_path)?;
+        let alice = OwnerId::new("alice")?;
+        let mine = store.list_events(Some(&alice), None, 10).await?;
+        assert_eq!(
+            mine.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![EventKind::SandboxCreated, EventKind::SandboxStopped]
+        );
+        let everyone = store.list_events(None, None, 10).await?;
+        assert_eq!(everyone.len(), 3);
+        let newer = store.list_events(None, Some(everyone[0].id), 10).await?;
+        assert_eq!(newer.len(), 2);
+        let last = store.list_events(None, None, 1).await?;
+        assert_eq!(last[0].at_ms, 30);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn events_are_pruned_to_the_most_recent_bound() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir(std::env::temp_dir().join(format!("fleet-ev-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let store = SqliteSandboxStore::open(dir.0.join("state.db"))?;
+        let total = MAX_STORED_EVENTS + 3;
+        for i in 0..total {
+            store
+                .record_event(ev(
+                    u64::try_from(i)?,
+                    "alice",
+                    EventKind::LeaseUpdated,
+                    "s",
+                )?)
+                .await?;
+        }
+        let kept = store
+            .list_events(None, None, usize::try_from(total)?)
+            .await?;
+        assert_eq!(i64::try_from(kept.len())?, MAX_STORED_EVENTS);
+        assert_eq!(kept.first().map(|e| e.at_ms), Some(3));
+        assert_eq!(
+            kept.last().map(|e| e.at_ms),
+            Some(u64::try_from(total - 1)?)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_a_pre_v4_database_creates_the_events_table()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir(std::env::temp_dir().join(format!("fleet-mig-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let db_path = dir.0.join("state.db");
+        {
+            let store = SqliteSandboxStore::open(&db_path)?;
+            drop(store);
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "DROP TABLE events; DELETE FROM schema_migrations WHERE version = 4;",
+            )?;
+        }
+        let store = SqliteSandboxStore::open(&db_path)?;
+        assert!(store.list_events(None, None, 10).await?.is_empty());
+        store
+            .record_event(ev(1, "alice", EventKind::SnapshotCreated, "s1")?)
+            .await?;
+        assert_eq!(store.list_events(None, None, 10).await?.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
