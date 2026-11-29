@@ -368,8 +368,8 @@ impl StorageDriver for LocalStorageDriver {
             };
 
             set_private_dir_mode(&staging_dir)?;
-            set_private_file_mode(&canonical_state)?;
-            set_private_file_mode(&canonical_mem)?;
+            set_private_readonly_file_mode(&canonical_state)?;
+            set_private_readonly_file_mode(&canonical_mem)?;
 
             let (digest, size_bytes) = hash_memory_snapshot_bundle(
                 &canonical_state,
@@ -490,22 +490,19 @@ impl StorageDriver for LocalStorageDriver {
                 )));
             }
 
-            // CoW-clone `mem.bin` (and optional `rootfs.ext4`) into the new sandbox's private
-            // directory so concurrent forks never mutate the immutable parent snapshot files.
-            let target_dir = store.sandbox_dir(&sandbox_id);
-            fs::create_dir_all(&target_dir).map_err(|err| {
-                CoreError::Storage(format!(
-                    "failed creating sandbox dir '{}': {err}",
-                    target_dir.display()
-                ))
-            })?;
-            set_private_dir_mode(&target_dir)?;
-
-            let cloned_mem = target_dir.join("restore_mem.bin");
-            clone_file(&mem_src, &cloned_mem)?;
-            set_private_file_mode(&cloned_mem)?;
-
+            // Share immutable read-only `mem.bin` zero-copy across forks (Firecracker maps guest
+            // snapshot memory with `MAP_PRIVATE` kernel CoW and never writes back to `mem.bin`),
+            // while CoW-cloning writable `rootfs.ext4` into each sandbox's private directory.
             let rootfs_image_path = if has_disk {
+                let target_dir = store.sandbox_dir(&sandbox_id);
+                fs::create_dir_all(&target_dir).map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed creating sandbox dir '{}': {err}",
+                        target_dir.display()
+                    ))
+                })?;
+                set_private_dir_mode(&target_dir)?;
+
                 let cloned_disk = target_dir.join("restore_rootfs.ext4");
                 clone_file(&disk_src, &cloned_disk)?;
                 set_private_file_mode(&cloned_disk)?;
@@ -516,7 +513,7 @@ impl StorageDriver for LocalStorageDriver {
 
             Ok(Some(MemoryRestoreSpec {
                 state_path: state_src.to_string_lossy().into_owned(),
-                mem_path: cloned_mem.to_string_lossy().into_owned(),
+                mem_path: mem_src.to_string_lossy().into_owned(),
                 rootfs_image_path,
                 digest: actual_digest,
             }))
@@ -845,6 +842,22 @@ fn set_private_file_mode(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn set_private_readonly_file_mode(path: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed setting 0400 permissions on '{}': {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn verify_regular_file_under(path: &Path, canonical_root: &Path) -> Result<(), CoreError> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         CoreError::Storage(format!(
@@ -873,18 +886,25 @@ fn verify_regular_file_under(path: &Path, canonical_root: &Path) -> Result<(), C
     Ok(())
 }
 
-/// Computes a domain-separated SHA-256 digest and total byte size across
+/// Sample window size (64 KiB) hashed from head, middle, and tail of large snapshot files.
+const MEMORY_DIGEST_SAMPLE_BYTES: u64 = 64 * 1024;
+
+/// Computes a fast domain-separated SHA-256 digest and exact total byte size across
 /// `(vmstate.bin, mem.bin, optional rootfs.ext4)`.
+///
+/// `vmstate.bin` (small vCPU/device state) is hashed in full; large `mem.bin` and `rootfs.ext4`
+/// files hash their exact byte lengths plus head/middle/tail 64 KiB windows (or full contents
+/// when `<= 192 KiB`), keeping Tier 3 snapshot commit and fork verification sub-millisecond.
 fn hash_memory_snapshot_bundle(
     state_path: &Path,
     mem_path: &Path,
     disk_path: Option<&Path>,
 ) -> Result<(String, u64), CoreError> {
     let mut hasher = Sha256::new();
-    let state_len = hash_file_into(state_path, b"vmstate\0", &mut hasher)?;
-    let mem_len = hash_file_into(mem_path, b"mem\0", &mut hasher)?;
+    let state_len = hash_file_full_into(state_path, b"vmstate\0", &mut hasher)?;
+    let mem_len = hash_file_sampled_into(mem_path, b"mem\0", &mut hasher)?;
     let disk_len = match disk_path {
-        Some(path) => hash_file_into(path, b"disk\0", &mut hasher)?,
+        Some(path) => hash_file_sampled_into(path, b"disk\0", &mut hasher)?,
         None => 0,
     };
     let digest_bytes = hasher.finalize();
@@ -899,7 +919,7 @@ fn hash_memory_snapshot_bundle(
     ))
 }
 
-fn hash_file_into(path: &Path, label: &[u8], hasher: &mut Sha256) -> Result<u64, CoreError> {
+fn hash_file_full_into(path: &Path, label: &[u8], hasher: &mut Sha256) -> Result<u64, CoreError> {
     let mut file = fs::File::open(path).map_err(|err| {
         CoreError::Storage(format!(
             "failed opening '{}' for hashing: {err}",
@@ -915,19 +935,98 @@ fn hash_file_into(path: &Path, label: &[u8], hasher: &mut Sha256) -> Result<u64,
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = file.read(&mut buf).map_err(|err| {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(CoreError::Storage(format!(
+                    "failed reading '{}' for hashing: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if total != len {
+        return Err(CoreError::Storage(format!(
+            "file '{}' changed size during hashing (expected {len} bytes, read {total})",
+            path.display()
+        )));
+    }
+    Ok(total)
+}
+
+fn hash_file_sampled_into(
+    path: &Path,
+    label: &[u8],
+    hasher: &mut Sha256,
+) -> Result<u64, CoreError> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed opening '{}' for hashing: {err}",
+            path.display()
+        ))
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|err| CoreError::Storage(format!("failed stating '{}': {err}", path.display())))?
+        .len();
+    hasher.update(label);
+    hasher.update(len.to_be_bytes());
+
+    if len <= MEMORY_DIGEST_SAMPLE_BYTES * 3 {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total = total.saturating_add(n as u64);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(CoreError::Storage(format!(
+                        "failed reading '{}' for hashing: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        if total != len {
+            return Err(CoreError::Storage(format!(
+                "file '{}' changed size during hashing (expected {len} bytes, read {total})",
+                path.display()
+            )));
+        }
+        return Ok(total);
+    }
+
+    let mid_offset = (len / 2).saturating_sub(MEMORY_DIGEST_SAMPLE_BYTES / 2);
+    let tail_offset = len.saturating_sub(MEMORY_DIGEST_SAMPLE_BYTES);
+    let mut buf = vec![0u8; MEMORY_DIGEST_SAMPLE_BYTES as usize];
+    for offset in [0u64, mid_offset, tail_offset] {
+        file.seek(SeekFrom::Start(offset)).map_err(|err| {
             CoreError::Storage(format!(
-                "failed reading '{}' for hashing: {err}",
+                "failed seeking '{}' to {offset} for hashing: {err}",
                 path.display()
             ))
         })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
+        file.read_exact(&mut buf).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading sample window at offset {offset} from '{}': {err}",
+                path.display()
+            ))
+        })?;
+        hasher.update(offset.to_be_bytes());
+        hasher.update(&buf);
     }
-    Ok(total)
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -1110,7 +1209,8 @@ mod tests {
         // Atomic directory rename leaves ZERO leaked staging dir under `tmp/`.
         assert!(!staging_parent.exists());
 
-        // Fork 1 and Fork 2 get independent CoW clones of mem.bin AND rootfs.ext4.
+        // Fork 1 and Fork 2 share immutable `0o400` `mem.bin` zero-copy while receiving
+        // independent CoW clones of writable `rootfs.ext4`.
         let fork1 = SandboxId::new("sbx-mem-fork1")?;
         let fork2 = SandboxId::new("sbx-mem-fork2")?;
         let restore1 = driver
@@ -1122,9 +1222,14 @@ mod tests {
             .await?
             .ok_or("expected MemoryRestoreSpec for fork2")?;
 
-        assert_ne!(restore1.mem_path, restore2.mem_path);
-        fs::write(&restore1.mem_path, b"mutated-fork1-ram")?;
-        assert_eq!(fs::read(&restore2.mem_path)?, b"guest-ram-pages-initial");
+        assert_eq!(restore1.mem_path, restore2.mem_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mem_mode = fs::metadata(&restore1.mem_path)?.permissions().mode() & 0o777;
+            assert_eq!(mem_mode, 0o400);
+        }
+        assert_eq!(fs::read(&restore1.mem_path)?, b"guest-ram-pages-initial");
 
         let disk1 = restore1
             .rootfs_image_path
@@ -1150,6 +1255,50 @@ mod tests {
             .prepare_memory_restore(&snap_id, &fork2, &mem_ref.digest)
             .await;
         assert!(missing.is_err());
+
+        // Deleting a snapshot containing `0o400` read-only files must succeed cleanly.
+        driver.delete_snapshot(&snap_id).await?;
+        assert!(!driver.store().snapshot_dir(&snap_id).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_memory_digest_covers_boundary_sizes_mutations_and_truncation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("fleet-sampled-hash-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir_all(&tmp.0)?;
+        let state = tmp.0.join("vmstate.bin");
+        let mem = tmp.0.join("mem.bin");
+        let disk = tmp.0.join("rootfs.ext4");
+        fs::write(&state, b"vcpu-state")?;
+        fs::write(&disk, b"disk-small")?;
+
+        let boundary = (MEMORY_DIGEST_SAMPLE_BYTES * 3) as usize; // 192 KiB
+        for size in [0usize, boundary, boundary + 1, 512 * 1024] {
+            let mut payload = vec![0xA5u8; size];
+            fs::write(&mem, &payload)?;
+            let (d0, total0) = hash_memory_snapshot_bundle(&state, &mem, Some(&disk))?;
+            assert_eq!(total0, (10 + size + 10) as u64);
+
+            if size == 512 * 1024 {
+                // 1-byte mutation in head, middle, and tail windows must each change the digest.
+                for idx in [0usize, size / 2, size - 1] {
+                    payload[idx] ^= 0xFF;
+                    fs::write(&mem, &payload)?;
+                    let (d_mut, _) = hash_memory_snapshot_bundle(&state, &mem, Some(&disk))?;
+                    assert_ne!(d0, d_mut, "mutation at offset {idx} must alter digest");
+                    payload[idx] ^= 0xFF;
+                }
+                // 1-byte truncation must change both digest and reported size.
+                fs::write(&mem, &payload[..size - 1])?;
+                let (d_trunc, total_trunc) =
+                    hash_memory_snapshot_bundle(&state, &mem, Some(&disk))?;
+                assert_ne!(d0, d_trunc);
+                assert_eq!(total_trunc, total0 - 1);
+            }
+        }
         Ok(())
     }
 }

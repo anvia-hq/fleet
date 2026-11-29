@@ -27,8 +27,15 @@ const SHIM_STOP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const SHIM_MEMORY_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const GUEST_PROXY_URL: &str = "http://127.0.0.1:18080";
 const GUEST_CA_CERT_PATH: &str = "/etc/fleet/ca.pem";
-const SHIM_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn next_shim_poll_delay(attempt: u32) -> Duration {
+    match attempt {
+        0..=14 => Duration::from_millis(2),
+        15..=39 => Duration::from_millis(5),
+        _ => Duration::from_millis(15),
+    }
+}
 const EXEC_RPC_GRACE: Duration = Duration::from_secs(5);
 const DEFAULT_EXEC_RPC_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_EXEC_RPC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
@@ -799,6 +806,7 @@ impl VmDriver for ShimVmDriver {
             "HOME",
             "DYLD_LIBRARY_PATH",
             "LD_LIBRARY_PATH",
+            "FLEET_VM_CONSOLE",
         ] {
             if config.secrets.iter().any(|s| s.env_var == key) {
                 continue;
@@ -992,6 +1000,7 @@ impl VmDriver for ShimVmDriver {
             SHIM_READY_TIMEOUT
         };
         let deadline = Instant::now() + ready_timeout;
+        let mut attempt: u32 = 0;
         loop {
             if let Some(status) = child.try_wait().map_err(|err| {
                 CoreError::Driver(format!("failed checking shim exit status: {err}"))
@@ -1031,7 +1040,8 @@ impl VmDriver for ShimVmDriver {
                 )));
             }
 
-            sleep(SHIM_POLL_INTERVAL).await;
+            sleep(next_shim_poll_delay(attempt)).await;
+            attempt = attempt.saturating_add(1);
         }
     }
 

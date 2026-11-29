@@ -16,8 +16,15 @@ use tracing::info;
 use crate::proxy_bridge::{parse_loopback_proxy_target, spawn_host_proxy_bridge};
 
 const AGENT_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
-const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const VSOCK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn next_poll_delay(attempt: u32) -> Duration {
+    match attempt {
+        0..=14 => Duration::from_millis(2),
+        15..=39 => Duration::from_millis(5),
+        _ => Duration::from_millis(15),
+    }
+}
 const MAX_DRAINED_STDERR_BYTES: usize = 4096;
 const MAX_LOG_TAIL_BYTES: usize = 512;
 /// Maximum safe Unix domain socket path length across macOS (`sun_path` = 104 bytes) and Linux.
@@ -217,6 +224,7 @@ pub async fn start_libkrun_vm(
 
     // Wait for guest `fleet-agent` readiness while monitoring child exit.
     let deadline = Instant::now() + AGENT_BOOT_TIMEOUT;
+    let mut attempt: u32 = 0;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -285,7 +293,8 @@ pub async fn start_libkrun_vm(
             )
             .into());
         }
-        sleep(AGENT_POLL_INTERVAL).await;
+        sleep(next_poll_delay(attempt)).await;
+        attempt = attempt.saturating_add(1);
     }
 
     let listener = match bind_private_unix_listener(&cfg.socket).await {
@@ -466,13 +475,13 @@ async fn request_guest_shutdown(vsock_socket: &Path) -> Result<(), ProtoError> {
     request_guest_shutdown_over(&GuestVsockTransport::DirectUnix(vsock_socket.to_path_buf())).await
 }
 
-pub(crate) async fn drain_child_stderr_forever(
-    mut stderr: tokio::process::ChildStderr,
-    ring: Arc<Mutex<Vec<u8>>>,
-) {
+pub(crate) async fn drain_child_stderr_forever<R>(mut stream: R, ring: Arc<Mutex<Vec<u8>>>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut chunk = [0u8; 512];
     loop {
-        match stderr.read(&mut chunk).await {
+        match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Ok(mut guard) = ring.lock() {

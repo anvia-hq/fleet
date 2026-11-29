@@ -14,14 +14,18 @@ use tracing::{info, warn};
 use crate::proxy_bridge::{parse_loopback_proxy_target, spawn_host_proxy_bridge};
 use crate::supervisor::{
     GuestVsockTransport, bind_private_unix_listener, connect_agent_session_over,
-    derive_sibling_path, drain_child_stderr_forever, prepare_socket_path, probe_guest_agent_over,
-    read_ring_snapshot, request_guest_shutdown_over, validate_unix_socket_path_len,
+    derive_sibling_path, drain_child_stderr_forever, next_poll_delay, prepare_socket_path,
+    probe_guest_agent_over, read_ring_snapshot, request_guest_shutdown_over,
+    validate_unix_socket_path_len,
 };
 
 const FIRECRACKER_API_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRECRACKER_AGENT_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const FIRECRACKER_GUEST_CID: u32 = 3;
+
+fn debug_console_enabled() -> bool {
+    std::env::var("FLEET_VM_CONSOLE").as_deref() == Ok("1")
+}
 /// Relative filenames inside each sandbox's private `0o700` Firecracker working directory (`<base>.d/`).
 /// Using relative paths guarantees `vmstate.bin` restores cleanly into any forked sandbox's own
 /// working directory with zero `EADDRINUSE`, zero shared RW ext4 corruption, and zero proxy hijacking.
@@ -202,17 +206,24 @@ pub async fn start_firecracker_vm(
         prepare_socket_path(&vsock_socket).await?;
     }
 
-    // Isolate the sandbox's writable ext4 rootfs inside `<vm_workdir>/rootfs.ext4` via OS CoW copy
-    // (Linux `copy_file_range` / macOS `fclonefileat`) — NEVER mount a shared host ext4 RW.
+    // Stage the sandbox's writable ext4 rootfs at `<vm_workdir>/rootfs.ext4`:
+    // - On Tier 3 memory restore, `cfg.restore_rootfs` is ALREADY a private per-sandbox CoW clone
+    //   created by `fleet-storage`; symlink `<vm_workdir>/rootfs.ext4` directly to it (inside our
+    //   private `0o700` `vm_workdir`) to eliminate a redundant 128 MiB+ copy across filesystems.
+    // - On cold boot, copy the immutable base image via `copy_private_file` so we NEVER mount a
+    //   shared host ext4 RW.
     let sandbox_rootfs = vm_workdir.join(REL_ROOTFS_IMAGE);
-    let src_rootfs = if is_restore {
-        cfg.restore_rootfs
+    let stage_res = if is_restore {
+        let restore_rootfs = cfg
+            .restore_rootfs
             .as_deref()
-            .ok_or("missing --restore-rootfs")?
+            .ok_or("missing --restore-rootfs")?;
+        link_private_restore_rootfs(restore_rootfs, &sandbox_rootfs).await
     } else {
-        cfg.rootfs.as_deref().ok_or("missing --rootfs")?
+        let base_rootfs = cfg.rootfs.as_deref().ok_or("missing --rootfs")?;
+        copy_private_file(base_rootfs, &sandbox_rootfs, false).await
     };
-    if let Err(err) = copy_private_file(src_rootfs, &sandbox_rootfs).await {
+    if let Err(err) = stage_res {
         cleanup_firecracker_paths(
             &cfg.socket,
             &api_socket,
@@ -243,6 +254,7 @@ pub async fn start_firecracker_vm(
         _ => None,
     };
 
+    let debug_console = debug_console_enabled();
     let mut cmd = tokio::process::Command::new(&cfg.firecracker_bin);
     cmd.env_clear();
     for key in ["PATH", "RUST_LOG", "TMPDIR", "HOME"] {
@@ -256,7 +268,11 @@ pub async fn start_firecracker_vm(
         .arg("--id")
         .arg(cfg.sandbox_id.as_str())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if debug_console {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -284,6 +300,11 @@ pub async fn start_firecracker_vm(
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(drain_child_stderr_forever(stderr, Arc::clone(&stderr_ring)));
     }
+    if debug_console {
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(drain_child_stderr_forever(stdout, Arc::clone(&stderr_ring)));
+        }
+    }
 
     let fail_and_cleanup = |mut child: tokio::process::Child,
                             bridge_shut_tx: watch::Sender<bool>,
@@ -302,6 +323,7 @@ pub async fn start_firecracker_vm(
 
     // Wait for Firecracker's API Unix socket to come up and enforce `0o600` permissions.
     let api_deadline = Instant::now() + FIRECRACKER_API_READY_TIMEOUT;
+    let mut api_attempt: u32 = 0;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -370,7 +392,8 @@ pub async fn start_firecracker_vm(
             )
             .await;
         }
-        sleep(POLL_INTERVAL).await;
+        sleep(next_poll_delay(api_attempt)).await;
+        api_attempt = api_attempt.saturating_add(1);
     }
 
     let api = FirecrackerApiClient::new(&api_socket);
@@ -434,6 +457,7 @@ pub async fn start_firecracker_vm(
     };
 
     let agent_deadline = Instant::now() + FIRECRACKER_AGENT_BOOT_TIMEOUT;
+    let mut agent_attempt: u32 = 0;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -502,7 +526,8 @@ pub async fn start_firecracker_vm(
             )
             .await;
         }
-        sleep(POLL_INTERVAL).await;
+        sleep(next_poll_delay(agent_attempt)).await;
+        agent_attempt = agent_attempt.saturating_add(1);
     }
 
     // Push the sandbox's fresh ephemeral MITM CA cert into guest `/etc/fleet/ca.pem` over vsock
@@ -605,7 +630,7 @@ pub async fn capture_firecracker_memory_snapshot(
         if let Some(dp) = disk_path {
             let live_rootfs = vm_workdir.join(REL_ROOTFS_IMAGE);
             if live_rootfs.is_file() {
-                copy_private_file(&live_rootfs, Path::new(dp))
+                copy_private_file(&live_rootfs, Path::new(dp), true)
                     .await
                     .map_err(|err| format!("failed capturing paused Firecracker rootfs: {err}"))?;
             }
@@ -641,10 +666,19 @@ pub async fn capture_firecracker_memory_snapshot(
 }
 
 fn default_firecracker_boot_args(vsock_port: u32) -> String {
+    let debug_console = debug_console_enabled();
     #[cfg(target_arch = "aarch64")]
-    let console_prefix = "console=ttyAMA0 keep_bootcon panic=1 pci=off";
+    let console_prefix = if debug_console {
+        "console=ttyAMA0 keep_bootcon panic=1 pci=off"
+    } else {
+        "quiet loglevel=0 panic=1 pci=off"
+    };
     #[cfg(not(target_arch = "aarch64"))]
-    let console_prefix = "console=ttyS0 reboot=k panic=1 pci=off";
+    let console_prefix = if debug_console {
+        "console=ttyS0 reboot=k panic=1 pci=off"
+    } else {
+        "quiet loglevel=0 8250.nr_uarts=0 reboot=k panic=1 pci=off"
+    };
 
     format!("{console_prefix} init=/sbin/fleet-agent -- --vsock-port {vsock_port}")
 }
@@ -686,7 +720,10 @@ async fn prepare_private_workdir(dir: &Path) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-async fn copy_private_file(src: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn link_private_restore_rootfs(
+    src: &Path,
+    dst: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let src_buf = src.to_path_buf();
     let dst_buf = dst.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
@@ -694,10 +731,64 @@ async fn copy_private_file(src: &Path, dst: &Path) -> Result<(), Box<dyn std::er
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "source rootfs image must be a regular non-symlink file",
+                "restore rootfs image must be a regular non-symlink file",
             ));
         }
-        std::fs::copy(&src_buf, &dst_buf)?;
+        // Canonicalize to an absolute path so relative `--restore-rootfs` inputs resolve
+        // unambiguously from inside `<vm_workdir>`.
+        let canonical_src = std::fs::canonicalize(&src_buf)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canonical_src, &dst_buf)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::copy(&canonical_src, &dst_buf)?;
+            Ok(())
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+async fn copy_private_file(
+    src: &Path,
+    dst: &Path,
+    allow_host_symlink: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let src_buf = src.to_path_buf();
+    let dst_buf = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+        let resolved = if allow_host_symlink {
+            let canonical = std::fs::canonicalize(&src_buf)?;
+            let meta = std::fs::symlink_metadata(&canonical)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "resolved rootfs image must be a regular file",
+                ));
+            }
+            canonical
+        } else {
+            let meta = std::fs::symlink_metadata(&src_buf)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "source rootfs image must be a regular non-symlink file",
+                ));
+            }
+            src_buf
+        };
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_buf) {
+            if dst_meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination rootfs path must not be a symlink",
+                ));
+            }
+        }
+        std::fs::copy(&resolved, &dst_buf)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -896,6 +987,95 @@ mod tests {
                 "PATCH /vm Resumed",
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_rootfs_link_fork_of_fork_snapshot_and_cleanup_preserve_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!(
+            "fleet-fc-link-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp.clone());
+
+        let store_dir = tmp.join("sandbox-store");
+        let workdir = tmp.join("vm.d");
+        std::fs::create_dir_all(&store_dir)?;
+        prepare_private_workdir(&workdir).await?;
+
+        let restore_rootfs = store_dir.join("restore_rootfs.ext4");
+        std::fs::write(&restore_rootfs, b"forked-ext4-contents")?;
+
+        // Leaf symlink as `--restore-rootfs` must be rejected.
+        #[cfg(unix)]
+        {
+            let bad_link = store_dir.join("evil.ext4");
+            std::os::unix::fs::symlink(&restore_rootfs, &bad_link)?;
+            assert!(
+                link_private_restore_rootfs(&bad_link, &workdir.join("bad.ext4"))
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Linking a regular restore rootfs (including via relative path) produces a valid
+        // absolute symlink inside `workdir` that `copy_private_file(..., true)` can snapshot.
+        let linked_rootfs = workdir.join(REL_ROOTFS_IMAGE);
+        link_private_restore_rootfs(&restore_rootfs, &linked_rootfs).await?;
+        assert!(linked_rootfs.is_file());
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(&linked_rootfs)?;
+            assert!(
+                target.is_absolute(),
+                "restore rootfs link target must be canonical absolute path"
+            );
+        }
+
+        // Simulate fork-of-a-fork snapshot capture through the host-only workdir symlink.
+        let captured_disk = tmp.join("fork_of_fork.ext4");
+        copy_private_file(&linked_rootfs, &captured_disk, true).await?;
+        assert_eq!(std::fs::read(&captured_disk)?, b"forked-ext4-contents");
+
+        // Destination symlink must be rejected by `copy_private_file`.
+        #[cfg(unix)]
+        {
+            let dst_victim = tmp.join("victim.txt");
+            std::fs::write(&dst_victim, b"keep-me")?;
+            let dst_link = tmp.join("dst_link.ext4");
+            std::os::unix::fs::symlink(&dst_victim, &dst_link)?;
+            assert!(
+                copy_private_file(&linked_rootfs, &dst_link, true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&dst_victim)?, b"keep-me");
+        }
+
+        // Cleaning up `vm_workdir` removes the symlink without deleting `restore_rootfs.ext4`.
+        cleanup_firecracker_paths(
+            &tmp.join("ctrl.sock"),
+            &tmp.join("api.sock"),
+            &workdir,
+            &workdir.join(REL_VSOCK_SOCKET),
+            None,
+        )
+        .await;
+        assert!(!workdir.exists());
+        assert!(restore_rootfs.is_file());
+        assert_eq!(std::fs::read(&restore_rootfs)?, b"forked-ext4-contents");
         Ok(())
     }
 }

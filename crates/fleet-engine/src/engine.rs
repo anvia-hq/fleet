@@ -1920,7 +1920,8 @@ mod tests {
         assert_eq!(reloaded.memory, snap.memory);
         assert_eq!(reloaded.backend_abi, snap.backend_abi);
 
-        // Two concurrent forks on matching driver/ABI get independent CoW-cloned mem files.
+        // Two concurrent forks on matching driver/ABI share immutable `mem.bin` zero-copy
+        // while receiving independent CoW-cloned `rootfs.ext4` images.
         let f1 = engine
             .fork_with_options(
                 &snap_id,
@@ -1951,7 +1952,9 @@ mod tests {
             .ok_or("fork 2 missing MemoryRestoreSpec")?;
         assert_eq!(r1.digest, mem_ref.digest);
         assert_eq!(r2.digest, mem_ref.digest);
-        assert_ne!(r1.mem_path, r2.mem_path);
+        // Zero-copy shared immutable `mem.bin` (Firecracker maps with MAP_PRIVATE CoW).
+        assert_eq!(r1.mem_path, r2.mem_path);
+        assert_ne!(r1.rootfs_image_path, r2.rootfs_image_path);
 
         // Stopped sandbox cannot take a live memory snapshot.
         engine.stop(&base.id, Some(&owner)).await?;
