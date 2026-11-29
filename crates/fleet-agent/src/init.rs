@@ -52,6 +52,9 @@ pub fn bootstrap_pid1(workspace_tag: Option<&str>) -> Result<Option<PathBuf>, St
             info!("fleet-agent initialized as guest PID 1");
             linux_sys::ensure_base_mounts();
         }
+        // Ensure `/dev/pts` is mounted even when launched as PID 2 under libkrun's `/init.krun`
+        // so interactive PTY allocation (`posix_openpt` / `/dev/pts/N`) always works.
+        linux_sys::ensure_devpts_mount();
         if let Some(tag) = workspace_tag {
             linux_sys::mount_virtiofs(tag, GUEST_WORKSPACE_DIR).map_err(|err| {
                 format!(
@@ -152,6 +155,11 @@ mod linux_sys {
             let _ = fs::create_dir_all(target);
             let _ = do_mount(source, target, fstype);
         }
+    }
+
+    pub(super) fn ensure_devpts_mount() {
+        let _ = fs::create_dir_all("/dev/pts");
+        let _ = do_mount("devpts", "/dev/pts", "devpts");
     }
 
     pub(super) fn mount_virtiofs(tag: &str, target: &str) -> io::Result<()> {

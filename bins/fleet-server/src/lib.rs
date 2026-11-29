@@ -1,4 +1,5 @@
 pub mod error;
+pub mod pty_ws;
 pub mod routes;
 pub mod state;
 

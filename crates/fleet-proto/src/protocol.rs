@@ -16,6 +16,68 @@ pub const MAX_FS_PAYLOAD_BYTES: usize = 512 * 1024;
 /// Maximum directory entries returned in a single `FsList` response so frames stay well below `MAX_FRAME_BYTES`.
 pub const MAX_FS_LIST_ENTRIES: usize = 2_000;
 
+/// Maximum raw byte payload for a single interactive PTY input/output frame (64 KiB).
+pub const MAX_PTY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Default terminal geometry when callers omit explicit PTY dimensions.
+pub const DEFAULT_PTY_COLS: u16 = 80;
+pub const DEFAULT_PTY_ROWS: u16 = 24;
+
+/// Maximum permitted PTY grid dimension (columns or rows).
+pub const MAX_PTY_DIMENSION: u16 = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyOpenRequest {
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_pty_cols")]
+    pub cols: u16,
+    #[serde(default = "default_pty_rows")]
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<String>,
+}
+
+const fn default_pty_cols() -> u16 {
+    DEFAULT_PTY_COLS
+}
+
+const fn default_pty_rows() -> u16 {
+    DEFAULT_PTY_ROWS
+}
+
+impl PtyOpenRequest {
+    #[must_use]
+    pub fn new_shell(cols: u16, rows: u16) -> Self {
+        Self {
+            command: vec!["/bin/sh".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            cols: cols.clamp(1, MAX_PTY_DIMENSION),
+            rows: rows.clamp(1, MAX_PTY_DIMENSION),
+            term: Some("xterm-256color".into()),
+        }
+    }
+
+    /// Normalizes geometry bounds and applies the default `/bin/sh` shell when command is empty.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if self.command.is_empty() {
+            self.command.push("/bin/sh".into());
+        }
+        self.cols = self.cols.clamp(1, MAX_PTY_DIMENSION);
+        self.rows = self.rows.clamp(1, MAX_PTY_DIMENSION);
+        if self.term.as_deref().is_none_or(str::is_empty) {
+            self.term = Some("xterm-256color".into());
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub command: Vec<String>,
@@ -104,6 +166,10 @@ pub enum AgentRequest {
     Hello { protocol_version: u16 },
     Health,
     Exec(ExecRequest),
+    PtyOpen(PtyOpenRequest),
+    PtyInput { data: Vec<u8> },
+    PtyResize { cols: u16, rows: u16 },
+    PtyClose,
     FsRead { path: String },
     FsWrite { path: String, data: Vec<u8> },
     FsList { path: String },
@@ -124,6 +190,13 @@ pub enum AgentResponse {
     },
     ExecStream(ExecOutputChunk),
     ExecDone(ExecResult),
+    PtyOpened,
+    PtyOutput {
+        data: Vec<u8>,
+    },
+    PtyExit {
+        exit_code: i32,
+    },
     FsReadOk {
         data: Vec<u8>,
     },
@@ -147,6 +220,10 @@ pub enum AgentResponse {
 pub enum ShimRequest {
     Status,
     Exec(ExecRequest),
+    PtyOpen(PtyOpenRequest),
+    PtyInput { data: Vec<u8> },
+    PtyResize { cols: u16, rows: u16 },
+    PtyClose,
     SyncFs,
     Stop,
 }
@@ -162,6 +239,13 @@ pub enum ShimResponse {
     },
     ExecStream(ExecOutputChunk),
     ExecDone(ExecResult),
+    PtyOpened,
+    PtyOutput {
+        data: Vec<u8>,
+    },
+    PtyExit {
+        exit_code: i32,
+    },
     SyncFsOk,
     StopAck,
     Error {

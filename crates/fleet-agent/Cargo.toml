@@ -13,12 +13,14 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock = "0.7"
 
 [lints.rust]
-# Only the narrow Linux PID 1 mount/reap syscall adapter in `init.rs` uses `#[allow(unsafe_code)]`.
+# Only the narrow Linux PID 1 mount/reap adapter (`init.rs`) and Unix PTY adapter (`pty.rs`) use `#[allow(unsafe_code)]`.
 unsafe_code = "deny"
 
 [lints.clippy]

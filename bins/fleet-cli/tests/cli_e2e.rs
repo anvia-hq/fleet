@@ -150,6 +150,46 @@ fn stateful_cli_persists_snapshots_forks_fs_and_ndjson_across_invocations()
     assert_eq!(events[1]["event"], "done");
     assert_eq!(events[1]["exit_code"], 0);
 
+    // 3b. Interactive PTY shell over piped stdin/stdout across separate invocation.
+    let mut shell_child = Command::new(&fleet_bin)
+        .arg("--driver")
+        .arg("shim")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .arg("--shim-bin")
+        .arg(&shim_bin)
+        .args([
+            "shell",
+            "sbx-cli-e2e",
+            "--owner",
+            "alice",
+            "--cols",
+            "100",
+            "--rows",
+            "32",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = shell_child.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(b"stty size\necho cli-shell-ok\nexit 5\n")?;
+    }
+    let shell_out = shell_child.wait_with_output()?;
+    assert_eq!(shell_out.status.code(), Some(5));
+    let shell_text = String::from_utf8_lossy(&shell_out.stdout);
+    assert!(
+        shell_text.contains("32 100"),
+        "expected '32 100' in shell output: {shell_text:?}"
+    );
+    assert!(
+        shell_text.contains("cli-shell-ok"),
+        "expected 'cli-shell-ok' in shell output: {shell_text:?}"
+    );
+
     // 4. Snapshot and fork an isolated branch.
     let snap = invoke(&[
         "snapshot",

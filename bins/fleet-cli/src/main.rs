@@ -1,3 +1,5 @@
+mod terminal;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -6,14 +8,14 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fleet_core::{
-    CoreError, DiffKind, EgressPolicy, ResourceLimits, SandboxConfig, SandboxSource, VmDriver,
-    WorkspaceMountMode,
+    CoreError, DiffKind, EgressPolicy, PtyOutputEvent, ResourceLimits, SandboxConfig,
+    SandboxSource, VmDriver, WorkspaceMountMode,
 };
 use fleet_engine::{FleetEngine, SqliteSandboxStore, SystemClock};
 use fleet_net::{HostNetworkDriver, SecretVault};
 use fleet_proto::{
-    ExecEvent, ExecRequest, FsEntryKind, MAX_FS_PAYLOAD_BYTES, OwnerId, SandboxId, SnapshotId,
-    WorkspaceId,
+    DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, ExecEvent, ExecRequest, FsEntryKind, MAX_FS_PAYLOAD_BYTES,
+    OwnerId, PtyOpenRequest, SandboxId, SnapshotId, WorkspaceId,
 };
 use fleet_storage::LocalStorageDriver;
 use fleet_vmm::{MockVmDriver, ShimDriverConfig, ShimVmDriver, resolve_agent_binary};
@@ -181,6 +183,37 @@ enum Command {
         ndjson: bool,
 
         #[arg(required = true, last = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Open an interactive PTY shell inside an existing running sandbox.
+    Shell {
+        sandbox_id: SandboxId,
+
+        #[arg(long)]
+        owner: Option<OwnerId>,
+
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Environment variables in KEY=VALUE format (repeatable).
+        #[arg(long = "env", value_parser = parse_env_pair)]
+        env_vars: Vec<(String, String)>,
+
+        /// Initial terminal columns (defaults to host TTY width or 80).
+        #[arg(long)]
+        cols: Option<u16>,
+
+        /// Initial terminal rows (defaults to host TTY height or 24).
+        #[arg(long)]
+        rows: Option<u16>,
+
+        /// TERM environment value inside the PTY (defaults to host $TERM or xterm-256color).
+        #[arg(long)]
+        term: Option<String>,
+
+        /// Optional shell/command to launch instead of `/bin/sh`.
+        #[arg(last = true)]
         cmd: Vec<String>,
     },
 
@@ -796,6 +829,122 @@ async fn run_cli(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &outcome,
             )?;
             Ok(exit_code_from_i32(outcome.exit_code))
+        }
+        Command::Shell {
+            sandbox_id,
+            owner,
+            cwd,
+            env_vars,
+            cols,
+            rows,
+            term,
+            cmd,
+        } => {
+            let owner = resolve_owner(owner)?;
+            let detected = terminal::detect_terminal_size();
+            let initial_cols = cols
+                .or_else(|| detected.map(|(c, _)| c))
+                .unwrap_or(DEFAULT_PTY_COLS);
+            let initial_rows = rows
+                .or_else(|| detected.map(|(_, r)| r))
+                .unwrap_or(DEFAULT_PTY_ROWS);
+
+            let mut pty_req = PtyOpenRequest::new_shell(initial_cols, initial_rows);
+            if !cmd.is_empty() {
+                pty_req.command = cmd;
+            }
+            pty_req.cwd = cwd;
+            pty_req.env = env_vars.into_iter().collect();
+            pty_req.term = term
+                .or_else(|| std::env::var("TERM").ok().filter(|v| !v.is_empty()))
+                .or_else(|| Some("xterm-256color".into()));
+
+            let mut pty = engine.open_pty(&sandbox_id, Some(&owner), pty_req).await?;
+            let is_tty = terminal::is_stdin_tty();
+            let raw_guard = terminal::RawTerminalGuard::enter_if_tty()?;
+            let (mut stdin_poller, mut stdin_rx) = terminal::StdinPoller::spawn()?;
+
+            let writer_for_stdin = Arc::clone(&pty.writer);
+            let stdin_task = tokio::spawn(async move {
+                while let Some(chunk) = stdin_rx.recv().await {
+                    if writer_for_stdin.write_input(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            #[cfg(unix)]
+            let resize_task = if is_tty {
+                let writer_for_resize = Arc::clone(&pty.writer);
+                Some(tokio::spawn(async move {
+                    if let Ok(mut sigwinch) = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::window_change(),
+                    ) {
+                        while sigwinch.recv().await.is_some() {
+                            if let Some((c, r)) = terminal::detect_terminal_size() {
+                                if writer_for_resize.resize(c, r).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let resize_task: Option<tokio::task::JoinHandle<()>> = {
+                let _ = is_tty;
+                None
+            };
+
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+            let mut loop_result: Result<i32, Box<dyn std::error::Error>> = Ok(0);
+            loop {
+                #[cfg(unix)]
+                let next_ev = tokio::select! {
+                    _ = sigterm.recv() => {
+                        let _ = pty.writer.close().await;
+                        loop_result = Ok(143);
+                        break;
+                    }
+                    ev = pty.reader.next_event() => ev,
+                };
+                #[cfg(not(unix))]
+                let next_ev = pty.reader.next_event().await;
+
+                match next_ev {
+                    Ok(Some(PtyOutputEvent::Data(bytes))) => {
+                        let mut out = std::io::stdout().lock();
+                        if let Err(err) = out.write_all(&bytes).and_then(|()| out.flush()) {
+                            loop_result = Err(err.into());
+                            break;
+                        }
+                    }
+                    Ok(Some(PtyOutputEvent::Exit { exit_code })) => {
+                        loop_result = Ok(exit_code);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        loop_result = Err(err.into());
+                        break;
+                    }
+                }
+            }
+
+            let _ = pty.writer.close().await;
+            stdin_poller.stop();
+            stdin_task.abort();
+            if let Some(task) = resize_task {
+                task.abort();
+            }
+            drop(raw_guard);
+            let exit_code = loop_result?;
+            Ok(exit_code_from_i32(exit_code))
         }
         Command::Ls { owner, all } => {
             let filter = if all {

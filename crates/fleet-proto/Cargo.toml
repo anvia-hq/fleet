@@ -17,7 +17,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
 
 [lints]
 workspace = true

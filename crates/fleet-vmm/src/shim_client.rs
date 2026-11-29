@@ -1,15 +1,23 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, ExecChunkSink, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+    CoreError, ExecChunkSink, ExecOutcome, PtyOutputEvent, PtyReader, PtySession, PtyWriter,
+    SandboxConfig, VmCapabilities, VmDriver, VmHandle,
 };
-use fleet_proto::codec::{read_frame, write_frame};
-use fleet_proto::{ExecRequest, ExecResult, OutputStream, SandboxId, ShimRequest, ShimResponse};
+use fleet_proto::codec::{FrameReader, read_frame, write_frame};
+use fleet_proto::{
+    ExecRequest, ExecResult, MAX_PTY_CHUNK_BYTES, MAX_PTY_DIMENSION, OutputStream, PtyOpenRequest,
+    SandboxId, ShimRequest, ShimResponse,
+};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
@@ -174,6 +182,35 @@ impl ShimClient {
         .map_err(|_| CoreError::Driver("timed out waiting for shim exec_stream response".into()))?
     }
 
+    pub async fn open_pty(&self, req: &PtyOpenRequest) -> Result<PtySession, CoreError> {
+        let stream = timeout(SHIM_RPC_TIMEOUT, async {
+            let mut stream = self.connect().await?;
+            write_frame(&mut stream, &ShimRequest::PtyOpen(req.clone().normalized())).await?;
+            match read_frame::<_, ShimResponse>(&mut stream).await? {
+                Some(ShimResponse::PtyOpened) => Ok(stream),
+                Some(ShimResponse::Error { message, .. }) => Err(CoreError::Driver(message)),
+                None => Err(CoreError::Driver(
+                    "shim closed connection before opening PTY".into(),
+                )),
+                other => Err(CoreError::Driver(format!(
+                    "unexpected shim pty_open response: {other:?}"
+                ))),
+            }
+        })
+        .await
+        .map_err(|_| CoreError::Driver("timed out opening shim PTY session".into()))??;
+
+        let (reader, writer) = stream.into_split();
+        Ok(PtySession {
+            writer: Arc::new(ShimPtyWriter {
+                writer: Mutex::new(writer),
+            }),
+            reader: Box::new(ShimPtyReader {
+                reader: FrameReader::new(reader),
+            }),
+        })
+    }
+
     pub async fn sync_fs(&self) -> Result<(), CoreError> {
         timeout(SHIM_RPC_TIMEOUT, async {
             let mut stream = self.connect().await?;
@@ -221,6 +258,70 @@ impl ShimClient {
                     self.socket_path.display()
                 ))
             })
+    }
+}
+
+struct ShimPtyWriter {
+    writer: Mutex<OwnedWriteHalf>,
+}
+
+#[async_trait]
+impl PtyWriter for ShimPtyWriter {
+    async fn write_input(&self, data: Vec<u8>) -> Result<(), CoreError> {
+        let mut guard = self.writer.lock().await;
+        for chunk in data.chunks(MAX_PTY_CHUNK_BYTES) {
+            write_frame(
+                &mut *guard,
+                &ShimRequest::PtyInput {
+                    data: chunk.to_vec(),
+                },
+            )
+            .await
+            .map_err(|err| CoreError::Driver(format!("failed writing PTY input: {err}")))?;
+        }
+        Ok(())
+    }
+
+    async fn resize(&self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        let mut guard = self.writer.lock().await;
+        write_frame(
+            &mut *guard,
+            &ShimRequest::PtyResize {
+                cols: cols.clamp(1, MAX_PTY_DIMENSION),
+                rows: rows.clamp(1, MAX_PTY_DIMENSION),
+            },
+        )
+        .await
+        .map_err(|err| CoreError::Driver(format!("failed sending PTY resize: {err}")))
+    }
+
+    async fn close(&self) -> Result<(), CoreError> {
+        let mut guard = self.writer.lock().await;
+        let _ = write_frame(&mut *guard, &ShimRequest::PtyClose).await;
+        let _ = guard.shutdown().await;
+        Ok(())
+    }
+}
+
+struct ShimPtyReader {
+    reader: FrameReader<OwnedReadHalf>,
+}
+
+#[async_trait]
+impl PtyReader for ShimPtyReader {
+    async fn next_event(&mut self) -> Result<Option<PtyOutputEvent>, CoreError> {
+        match self.reader.read_frame::<ShimResponse>().await {
+            Ok(Some(ShimResponse::PtyOutput { data })) => Ok(Some(PtyOutputEvent::Data(data))),
+            Ok(Some(ShimResponse::PtyExit { exit_code })) => {
+                Ok(Some(PtyOutputEvent::Exit { exit_code }))
+            }
+            Ok(Some(ShimResponse::Error { message, .. })) => Err(CoreError::Driver(message)),
+            Ok(None) => Ok(None),
+            Ok(other) => Err(CoreError::Driver(format!(
+                "unexpected shim PTY response frame: {other:?}"
+            ))),
+            Err(err) => Err(CoreError::Driver(format!("PTY stream read error: {err}"))),
+        }
     }
 }
 
@@ -788,6 +889,15 @@ impl VmDriver for ShimVmDriver {
     ) -> Result<ExecResult, CoreError> {
         let client = client_from_handle(handle)?;
         client.exec_stream(req, on_chunk).await
+    }
+
+    async fn open_pty(
+        &self,
+        handle: &VmHandle,
+        req: &PtyOpenRequest,
+    ) -> Result<PtySession, CoreError> {
+        let client = client_from_handle(handle)?;
+        client.open_pty(req).await
     }
 
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError> {

@@ -165,6 +165,22 @@ where
             AgentRequest::Exec(exec_req) => {
                 handle_exec(&mut stream, exec_req, state.default_cwd.as_deref()).await?;
             }
+            AgentRequest::PtyOpen(pty_req) => {
+                crate::pty::handle_pty(&mut stream, pty_req, state.default_cwd.as_deref()).await?;
+                return Ok(SessionOutcome::Closed);
+            }
+            AgentRequest::PtyInput { .. }
+            | AgentRequest::PtyResize { .. }
+            | AgentRequest::PtyClose => {
+                write_frame(
+                    &mut stream,
+                    &AgentResponse::Error {
+                        code: ProtoErrorCode::InvalidRequest,
+                        message: "PTY control frames require an active PtyOpen session".into(),
+                    },
+                )
+                .await?;
+            }
             AgentRequest::FsRead { path } => {
                 let resp = handle_fs_read(state.fs_root.clone(), path).await;
                 write_frame(&mut stream, &resp).await?;

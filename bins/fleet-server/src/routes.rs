@@ -52,6 +52,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/sandboxes/{id}", get(get_sandbox).delete(destroy_sandbox))
         .route("/sandboxes/{id}/exec", post(exec_sandbox))
         .route("/sandboxes/{id}/exec/stream", post(exec_sandbox_stream))
+        .route("/sandboxes/{id}/pty", get(crate::pty_ws::pty_websocket))
         .route("/sandboxes/{id}/fs/read", post(fs_read))
         .route("/sandboxes/{id}/fs/write", post(fs_write))
         .route("/sandboxes/{id}/fs/list", get(fs_list))
@@ -746,7 +747,7 @@ fn extract_owner(headers: &HeaderMap) -> Result<Option<OwnerId>, ApiError> {
     Ok(Some(OwnerId::new(s)?))
 }
 
-fn require_owner(headers: &HeaderMap) -> Result<OwnerId, ApiError> {
+pub(crate) fn require_owner(headers: &HeaderMap) -> Result<OwnerId, ApiError> {
     extract_owner(headers)?.ok_or_else(|| {
         ApiError::bad_request("X-Fleet-Owner header is required for owner-scoped operations")
     })

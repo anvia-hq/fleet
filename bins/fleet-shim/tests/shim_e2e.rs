@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fleet_core::{SandboxConfig, SandboxSource, SandboxState};
+use fleet_core::{PtyOutputEvent, SandboxConfig, SandboxSource, SandboxState};
 use fleet_engine::FleetEngine;
-use fleet_proto::{ExecRequest, OwnerId, SandboxId, WorkspaceId};
+use fleet_proto::{ExecRequest, OwnerId, PtyOpenRequest, SandboxId, WorkspaceId};
 use fleet_vmm::{ShimClient, ShimDriverConfig, ShimVmDriver};
 
 struct TempDirGuard(PathBuf);
@@ -61,6 +61,33 @@ async fn shim_driver_runs_full_sandbox_lifecycle_over_unix_socket()
     assert_eq!(out.stdout, b"hello-shim\n");
 
     engine.sync_fs(&record.id, Some(&owner)).await?;
+
+    // Interactive PTY over shim Unix socket (input + resize + exit code).
+    let mut pty = engine
+        .open_pty(&record.id, Some(&owner), PtyOpenRequest::new_shell(80, 24))
+        .await?;
+    pty.writer.resize(110, 35).await?;
+    pty.writer
+        .write_input(b"stty size\necho hi-pty\nexit 9\n".to_vec())
+        .await?;
+    let mut pty_out = Vec::new();
+    let pty_exit = loop {
+        match pty.reader.next_event().await? {
+            Some(PtyOutputEvent::Data(bytes)) => pty_out.extend_from_slice(&bytes),
+            Some(PtyOutputEvent::Exit { exit_code }) => break exit_code,
+            None => return Err("PTY stream ended before Exit event".into()),
+        }
+    };
+    let pty_text = String::from_utf8_lossy(&pty_out);
+    assert_eq!(pty_exit, 9);
+    assert!(
+        pty_text.contains("35 110"),
+        "unexpected PTY output: {pty_text:?}"
+    );
+    assert!(
+        pty_text.contains("hi-pty"),
+        "unexpected PTY output: {pty_text:?}"
+    );
 
     let stopped = engine.stop(&record.id, Some(&owner)).await?;
     assert_eq!(stopped.state, SandboxState::Stopped);

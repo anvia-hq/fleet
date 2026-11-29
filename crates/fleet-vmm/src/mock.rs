@@ -4,10 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use fleet_core::{
-    CoreError, ExecChunkSink, ExecOutcome, SandboxConfig, VmCapabilities, VmDriver, VmHandle,
+    CoreError, ExecChunkSink, ExecOutcome, PtyOutputEvent, PtyReader, PtySession, PtyWriter,
+    SandboxConfig, VmCapabilities, VmDriver, VmHandle,
 };
-use fleet_proto::{ExecOutputChunk, ExecRequest, ExecResult, OutputStream, SandboxId};
-use tokio::sync::RwLock;
+use fleet_proto::{
+    ExecOutputChunk, ExecRequest, ExecResult, MAX_PTY_DIMENSION, OutputStream, PtyOpenRequest,
+    SandboxId,
+};
+use tokio::sync::{RwLock, mpsc};
 
 pub type MockExecHandler =
     Arc<dyn Fn(&SandboxConfig, &ExecRequest) -> Result<ExecOutcome, CoreError> + Send + Sync>;
@@ -199,6 +203,37 @@ impl VmDriver for MockVmDriver {
         })
     }
 
+    async fn open_pty(
+        &self,
+        handle: &VmHandle,
+        req: &PtyOpenRequest,
+    ) -> Result<PtySession, CoreError> {
+        let config = {
+            let guard = self.instances.read().await;
+            let instance = guard
+                .get(&handle.sandbox_id)
+                .ok_or_else(|| CoreError::SandboxNotFound(handle.sandbox_id.clone()))?;
+            if !instance.alive {
+                return Err(CoreError::Driver(format!(
+                    "mock sandbox '{}' is not running",
+                    handle.sandbox_id
+                )));
+            }
+            instance.config.clone()
+        };
+
+        let normalized = req.clone().normalized();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MockPtyCmd>(32);
+        let (out_tx, out_rx) = mpsc::channel::<PtyOutputEvent>(32);
+
+        tokio::spawn(run_mock_pty(config, normalized, cmd_rx, out_tx));
+
+        Ok(PtySession {
+            writer: Arc::new(MockPtyWriter { tx: cmd_tx }),
+            reader: Box::new(MockPtyReader { rx: out_rx }),
+        })
+    }
+
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError> {
         let mut guard = self.instances.write().await;
         let instance = guard
@@ -226,4 +261,130 @@ impl VmDriver for MockVmDriver {
         let guard = self.instances.read().await;
         Ok(guard.get(&handle.sandbox_id).is_some_and(|i| i.alive))
     }
+}
+
+enum MockPtyCmd {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Close,
+}
+
+struct MockPtyWriter {
+    tx: mpsc::Sender<MockPtyCmd>,
+}
+
+#[async_trait]
+impl PtyWriter for MockPtyWriter {
+    async fn write_input(&self, data: Vec<u8>) -> Result<(), CoreError> {
+        self.tx
+            .send(MockPtyCmd::Input(data))
+            .await
+            .map_err(|_| CoreError::Driver("mock PTY session closed".into()))
+    }
+
+    async fn resize(&self, cols: u16, rows: u16) -> Result<(), CoreError> {
+        self.tx
+            .send(MockPtyCmd::Resize { cols, rows })
+            .await
+            .map_err(|_| CoreError::Driver("mock PTY session closed".into()))
+    }
+
+    async fn close(&self) -> Result<(), CoreError> {
+        let _ = self.tx.send(MockPtyCmd::Close).await;
+        Ok(())
+    }
+}
+
+struct MockPtyReader {
+    rx: mpsc::Receiver<PtyOutputEvent>,
+}
+
+#[async_trait]
+impl PtyReader for MockPtyReader {
+    async fn next_event(&mut self) -> Result<Option<PtyOutputEvent>, CoreError> {
+        Ok(self.rx.recv().await)
+    }
+}
+
+async fn run_mock_pty(
+    config: SandboxConfig,
+    req: PtyOpenRequest,
+    mut cmd_rx: mpsc::Receiver<MockPtyCmd>,
+    out_tx: mpsc::Sender<PtyOutputEvent>,
+) {
+    let mut cols = req.cols;
+    let mut rows = req.rows;
+    let cwd = req.cwd.unwrap_or_else(|| "/workspace".into());
+    let mut line_buf = String::new();
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            MockPtyCmd::Resize {
+                cols: new_cols,
+                rows: new_rows,
+            } => {
+                cols = new_cols.clamp(1, MAX_PTY_DIMENSION);
+                rows = new_rows.clamp(1, MAX_PTY_DIMENSION);
+            }
+            MockPtyCmd::Close => {
+                let _ = out_tx.send(PtyOutputEvent::Exit { exit_code: 0 }).await;
+                return;
+            }
+            MockPtyCmd::Input(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                for ch in text.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        let line = line_buf.trim().to_string();
+                        line_buf.clear();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if line == "exit" || line.starts_with("exit ") {
+                            let code = line
+                                .strip_prefix("exit")
+                                .and_then(|rest| rest.trim().parse::<i32>().ok())
+                                .unwrap_or(0);
+                            let _ = out_tx.send(PtyOutputEvent::Exit { exit_code: code }).await;
+                            return;
+                        }
+                        let response = if line == "stty size" {
+                            format!("{rows} {cols}\r\n")
+                        } else if line == "pwd" {
+                            format!("{cwd}\r\n")
+                        } else if let Some(rest) = line.strip_prefix("echo ") {
+                            format!("{rest}\r\n")
+                        } else if line == "env" {
+                            let mut merged = config.env.clone();
+                            for (k, v) in &req.env {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                            for secret in &config.secrets {
+                                merged.insert(secret.env_var.clone(), secret.placeholder.clone());
+                            }
+                            if let Some(term) = &req.term {
+                                merged.entry("TERM".into()).or_insert_with(|| term.clone());
+                            }
+                            merged
+                                .into_iter()
+                                .map(|(k, v)| format!("{k}={v}\r\n"))
+                                .collect()
+                        } else {
+                            format!("mock-pty:{line}\r\n")
+                        };
+                        if out_tx
+                            .send(PtyOutputEvent::Data(response.into_bytes()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else {
+                        line_buf.push(ch);
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = out_tx.send(PtyOutputEvent::Exit { exit_code: 0 }).await;
 }

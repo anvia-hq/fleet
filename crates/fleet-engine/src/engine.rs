@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use fleet_core::{
     BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ImageSummary,
-    NetworkAttachment, NetworkDriver, SandboxConfig, SandboxRecord, SandboxSource, SandboxState,
-    Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
-    WorkspaceMountMode,
+    NetworkAttachment, NetworkDriver, PtySession, SandboxConfig, SandboxRecord, SandboxSource,
+    SandboxState, Snapshot, SnapshotStore, StorageDriver, VmCapabilities, VmDriver, VmLaunchSpec,
+    WorkspaceDiff, WorkspaceMountMode,
 };
-use fleet_proto::{ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId};
+use fleet_proto::{
+    ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
+};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -16,6 +18,20 @@ use crate::store::{InMemorySandboxStore, SandboxStore, StoredSandbox};
 /// Sandboxes stuck in transitional states (`Creating`/`Starting`/`Stopping`/`Snapshotting`)
 /// longer than this elapsed duration *in that state* are recovered to `Failed` by `reconcile`.
 const STALE_TRANSITION_MS: u64 = 60_000;
+
+/// Host-managed proxy/CA environment variables that callers must never override via exec/PTY.
+const RESERVED_NET_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "CARGO_HTTP_CAINFO",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
@@ -380,6 +396,34 @@ impl FleetEngine {
             .touch_last_active(id, self.clock.now_ms())
             .await?;
         Ok(result)
+    }
+
+    pub async fn open_pty(
+        &self,
+        id: &SandboxId,
+        owner: Option<&OwnerId>,
+        req: PtyOpenRequest,
+    ) -> Result<PtySession, CoreError> {
+        let entry = self.load_owned(id, owner).await?;
+        if entry.record.state != SandboxState::Running {
+            return Err(CoreError::UnexpectedState {
+                sandbox_id: id.clone(),
+                state: entry.record.state,
+                expected: "running",
+            });
+        }
+        let handle = entry.handle.as_ref().ok_or_else(|| {
+            CoreError::Driver(format!("running sandbox '{id}' is missing a VM handle"))
+        })?;
+
+        let normalized = req.normalized();
+        validate_pty_request(&normalized)?;
+        let session = self.driver.open_pty(handle, &normalized).await?;
+        let _ = self
+            .store
+            .touch_last_active(id, self.clock.now_ms())
+            .await?;
+        Ok(session)
     }
 
     /// Captures an instant CoW disk snapshot of a `Running` (flushing guest buffers via `sync_fs`)
@@ -894,6 +938,51 @@ impl FleetEngine {
     }
 }
 
+fn validate_pty_request(req: &PtyOpenRequest) -> Result<(), CoreError> {
+    for arg in &req.command {
+        if arg.is_empty() || arg.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "pty command arguments must be non-empty without NUL bytes",
+            ));
+        }
+    }
+    if let Some(cwd) = &req.cwd {
+        if cwd.is_empty() || cwd.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "pty cwd must be non-empty without NUL bytes",
+            ));
+        }
+    }
+    if let Some(term) = &req.term {
+        if term.is_empty() || term.contains('\0') || term.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig(
+                "pty term must be non-empty without control characters",
+            ));
+        }
+    }
+    for (key, value) in &req.env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "pty env key must be non-empty without '=' or NUL",
+            ));
+        }
+        if value.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "pty env value must not contain NUL",
+            ));
+        }
+        if RESERVED_NET_ENV
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+        {
+            return Err(CoreError::InvalidConfig(
+                "pty env must not override host-managed proxy or CA variables",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn apply_network_attachment(config: &mut SandboxConfig, attachment: &NetworkAttachment) {
     config
         .env
@@ -1345,6 +1434,16 @@ mod tests {
                 })
             }
 
+            async fn open_pty(
+                &self,
+                _handle: &VmHandle,
+                _req: &PtyOpenRequest,
+            ) -> Result<PtySession, CoreError> {
+                Err(CoreError::Driver(
+                    "blocking test driver does not support PTY".into(),
+                ))
+            }
+
             async fn sync_fs(&self, _handle: &VmHandle) -> Result<(), CoreError> {
                 Ok(())
             }
@@ -1562,6 +1661,51 @@ mod tests {
             unconfigured.create(need_net).await,
             Err(CoreError::Network(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_pty_rejects_managed_env_overrides_and_invalid_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let driver = Arc::new(MockVmDriver::new());
+        let engine = FleetEngine::new(driver);
+        let owner = OwnerId::new("alice")?;
+        let record = engine.create(test_config("sbx_pty_val", "alice")?).await?;
+
+        let mut proxy_override = PtyOpenRequest::new_shell(80, 24);
+        proxy_override
+            .env
+            .insert("http_proxy".into(), "http://evil:9999".into());
+        assert!(matches!(
+            engine
+                .open_pty(&record.id, Some(&owner), proxy_override)
+                .await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let mut ca_override = PtyOpenRequest::new_shell(80, 24);
+        ca_override
+            .env
+            .insert("SSL_CERT_FILE".into(), "/tmp/bad.pem".into());
+        assert!(matches!(
+            engine.open_pty(&record.id, Some(&owner), ca_override).await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let mut empty_cwd = PtyOpenRequest::new_shell(80, 24);
+        empty_cwd.cwd = Some(String::new());
+        assert!(matches!(
+            engine.open_pty(&record.id, Some(&owner), empty_cwd).await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        let mut nul_term = PtyOpenRequest::new_shell(80, 24);
+        nul_term.term = Some("xterm\0evil".into());
+        assert!(matches!(
+            engine.open_pty(&record.id, Some(&owner), nul_term).await,
+            Err(CoreError::InvalidConfig(_))
+        ));
+
         Ok(())
     }
 }

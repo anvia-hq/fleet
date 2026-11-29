@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fleet_proto::{
-    ExecOutputChunk, ExecRequest, ExecResult, FsEntry, OwnerId, SandboxId, SnapshotId,
+    ExecOutputChunk, ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId,
+    SnapshotId,
 };
 
 use crate::{
@@ -12,6 +13,33 @@ use crate::{
 
 /// Callback sink invoked synchronously as each output chunk arrives during `exec_stream`.
 pub type ExecChunkSink = Arc<dyn Fn(ExecOutputChunk) + Send + Sync>;
+
+/// Events produced by an active interactive PTY session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyOutputEvent {
+    Data(Vec<u8>),
+    Exit { exit_code: i32 },
+}
+
+/// Write/control half of a full-duplex interactive PTY session.
+#[async_trait]
+pub trait PtyWriter: Send + Sync {
+    async fn write_input(&self, data: Vec<u8>) -> Result<(), CoreError>;
+    async fn resize(&self, cols: u16, rows: u16) -> Result<(), CoreError>;
+    async fn close(&self) -> Result<(), CoreError>;
+}
+
+/// Read half of a full-duplex interactive PTY session.
+#[async_trait]
+pub trait PtyReader: Send {
+    async fn next_event(&mut self) -> Result<Option<PtyOutputEvent>, CoreError>;
+}
+
+/// Full-duplex interactive PTY session handle returned by `VmDriver::open_pty`.
+pub struct PtySession {
+    pub writer: Arc<dyn PtyWriter>,
+    pub reader: Box<dyn PtyReader>,
+}
 
 /// Monotonic/wall clock port so domain orchestration stays deterministically testable.
 pub trait Clock: Send + Sync {
@@ -35,6 +63,12 @@ pub trait VmDriver: Send + Sync {
         req: &ExecRequest,
         on_chunk: ExecChunkSink,
     ) -> Result<ExecResult, CoreError>;
+
+    async fn open_pty(
+        &self,
+        handle: &VmHandle,
+        req: &PtyOpenRequest,
+    ) -> Result<PtySession, CoreError>;
 
     async fn sync_fs(&self, handle: &VmHandle) -> Result<(), CoreError>;
 

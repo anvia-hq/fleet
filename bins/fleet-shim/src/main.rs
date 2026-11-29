@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use fleet_core::{ResourceLimits, SandboxConfig, SandboxSource, VmDriver, VmHandle};
-use fleet_proto::codec::{read_frame, write_frame};
+use fleet_core::{
+    PtyOutputEvent, ResourceLimits, SandboxConfig, SandboxSource, VmDriver, VmHandle,
+};
+use fleet_proto::codec::{FrameReader, read_frame, write_frame};
 use fleet_proto::{
-    AgentRequest, AgentResponse, ExecOutputChunk, ExecResult, OutputStream, OwnerId,
-    PROTOCOL_VERSION, ProtoError, ProtoErrorCode, SandboxId, ShimRequest, ShimResponse,
-    WorkspaceId,
+    AgentRequest, AgentResponse, ExecOutputChunk, ExecResult, MAX_PTY_CHUNK_BYTES, OutputStream,
+    OwnerId, PROTOCOL_VERSION, ProtoError, ProtoErrorCode, PtyOpenRequest, SandboxId, ShimRequest,
+    ShimResponse, WorkspaceId,
 };
 use fleet_vmm::MockVmDriver;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -316,20 +318,23 @@ async fn serve_control_loop(
             res = listener.accept() => res,
             _ = child_exit_fut => {
                 info!(sandbox_id = %state.sandbox_id, "libkrun child exited; stopping shim");
+                let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     return (Ok(()), stop_ack_handles);
                 }
                 continue;
             }
             _ = tokio::signal::ctrl_c() => {
                 info!(sandbox_id = %state.sandbox_id, "shim received SIGINT");
+                let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
             _ = sigterm.recv() => {
                 info!(sandbox_id = %state.sandbox_id, "shim received SIGTERM");
+                let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
         };
@@ -338,15 +343,17 @@ async fn serve_control_loop(
         let accept_res = tokio::select! {
             res = listener.accept() => res,
             _ = child_exit_fut => {
+                let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     return (Ok(()), stop_ack_handles);
                 }
                 continue;
             }
             _ = tokio::signal::ctrl_c() => {
+                let _ = shutdown_tx.send(true);
                 return (Ok(()), stop_ack_handles);
             }
         };
@@ -391,20 +398,38 @@ async fn serve_control_loop(
 }
 
 async fn handle_control_connection<S>(
-    mut stream: S,
+    stream: S,
     state: &ShimState,
     shutdown_tx: watch::Sender<bool>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
     mut vm_stopped_rx: watch::Receiver<bool>,
 ) -> Result<(), ProtoError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    while let Some(request) = read_frame::<_, ShimRequest>(&mut stream).await? {
+    let (stream_rd, mut stream_wr) = tokio::io::split(stream);
+    let mut client_reader = FrameReader::new(stream_rd);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+        let next_req = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            frame = client_reader.read_frame::<ShimRequest>() => frame?,
+        };
+        let Some(request) = next_req else {
+            break;
+        };
         match request {
             ShimRequest::Status => {
                 write_frame(
-                    &mut stream,
+                    &mut stream_wr,
                     &ShimResponse::Status {
                         sandbox_id: state.sandbox_id.clone(),
                         pid: std::process::id(),
@@ -420,7 +445,7 @@ where
                         Ok(outcome) => {
                             if !outcome.stdout.is_empty() {
                                 write_frame(
-                                    &mut stream,
+                                    &mut stream_wr,
                                     &ShimResponse::ExecStream(ExecOutputChunk {
                                         stream: OutputStream::Stdout,
                                         data: outcome.stdout,
@@ -430,7 +455,7 @@ where
                             }
                             if !outcome.stderr.is_empty() {
                                 write_frame(
-                                    &mut stream,
+                                    &mut stream_wr,
                                     &ShimResponse::ExecStream(ExecOutputChunk {
                                         stream: OutputStream::Stderr,
                                         data: outcome.stderr,
@@ -439,7 +464,7 @@ where
                                 .await?;
                             }
                             write_frame(
-                                &mut stream,
+                                &mut stream_wr,
                                 &ShimResponse::ExecDone(ExecResult {
                                     exit_code: outcome.exit_code,
                                     duration_ms: outcome.duration_ms,
@@ -450,7 +475,7 @@ where
                         }
                         Err(err) => {
                             write_frame(
-                                &mut stream,
+                                &mut stream_wr,
                                 &ShimResponse::Error {
                                     code: ProtoErrorCode::ExecFailed,
                                     message: err.to_string(),
@@ -461,16 +486,59 @@ where
                     }
                 }
                 ShimBackend::Libkrun { vsock_socket } => {
-                    forward_exec_to_guest(&mut stream, vsock_socket, exec_req, shutdown_rx.clone())
-                        .await?;
+                    forward_exec_to_guest(
+                        &mut stream_wr,
+                        vsock_socket,
+                        exec_req,
+                        shutdown_rx.clone(),
+                    )
+                    .await?;
                 }
             },
+            ShimRequest::PtyOpen(pty_req) => {
+                match &state.backend {
+                    ShimBackend::Mock { driver, handle } => {
+                        handle_mock_pty(
+                            &mut client_reader,
+                            &mut stream_wr,
+                            driver,
+                            handle,
+                            pty_req,
+                            shutdown_rx.clone(),
+                        )
+                        .await?;
+                    }
+                    ShimBackend::Libkrun { vsock_socket } => {
+                        forward_pty_to_guest(
+                            &mut client_reader,
+                            &mut stream_wr,
+                            vsock_socket,
+                            pty_req,
+                            shutdown_rx.clone(),
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(());
+            }
+            ShimRequest::PtyInput { .. }
+            | ShimRequest::PtyResize { .. }
+            | ShimRequest::PtyClose => {
+                write_frame(
+                    &mut stream_wr,
+                    &ShimResponse::Error {
+                        code: ProtoErrorCode::InvalidRequest,
+                        message: "PTY control frames require an active PtyOpen session".into(),
+                    },
+                )
+                .await?;
+            }
             ShimRequest::SyncFs => match &state.backend {
                 ShimBackend::Mock { driver, handle } => match driver.sync_fs(handle).await {
-                    Ok(()) => write_frame(&mut stream, &ShimResponse::SyncFsOk).await?,
+                    Ok(()) => write_frame(&mut stream_wr, &ShimResponse::SyncFsOk).await?,
                     Err(err) => {
                         write_frame(
-                            &mut stream,
+                            &mut stream_wr,
                             &ShimResponse::Error {
                                 code: ProtoErrorCode::Internal,
                                 message: err.to_string(),
@@ -480,7 +548,7 @@ where
                     }
                 },
                 ShimBackend::Libkrun { vsock_socket } => {
-                    forward_sync_to_guest(&mut stream, vsock_socket).await?;
+                    forward_sync_to_guest(&mut stream_wr, vsock_socket).await?;
                 }
             },
             ShimRequest::Stop => {
@@ -492,7 +560,7 @@ where
                         break;
                     }
                 }
-                write_frame(&mut stream, &ShimResponse::StopAck).await?;
+                write_frame(&mut stream_wr, &ShimResponse::StopAck).await?;
                 return Ok(());
             }
         }
@@ -501,14 +569,14 @@ where
     Ok(())
 }
 
-async fn forward_exec_to_guest<S>(
-    client: &mut S,
+async fn forward_exec_to_guest<W>(
+    client: &mut W,
     vsock_socket: &Path,
     exec_req: fleet_proto::ExecRequest,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ProtoError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let exec_budget = match exec_req.timeout_ms {
         Some(ms) => {
@@ -532,23 +600,38 @@ where
         }
     };
 
-    if let Err(err) = timeout(
+    match timeout(
         GUEST_SYNC_TIMEOUT,
         write_frame(&mut guest, &AgentRequest::Exec(exec_req)),
     )
     .await
     {
-        write_frame(
-            client,
-            &ShimResponse::Error {
-                code: ProtoErrorCode::Internal,
-                message: format!("timed out sending exec to guest: {err}"),
-            },
-        )
-        .await?;
-        return Ok(());
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("failed sending exec to guest: {err}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_frame(
+                client,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "timed out sending exec to guest".into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
     }
 
+    let mut guest_reader = FrameReader::new(guest);
     let deadline = tokio::time::Instant::now() + exec_budget;
     loop {
         if *shutdown_rx.borrow() {
@@ -564,19 +647,21 @@ where
         }
 
         let frame_res = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                write_frame(
-                    client,
-                    &ShimResponse::Error {
-                        code: ProtoErrorCode::Internal,
-                        message: "sandbox is shutting down".into(),
-                    },
-                )
-                .await?;
-                return Ok(());
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    write_frame(
+                        client,
+                        &ShimResponse::Error {
+                            code: ProtoErrorCode::Internal,
+                            message: "sandbox is shutting down".into(),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                continue;
             }
-            res = tokio::time::timeout_at(deadline, read_frame::<_, AgentResponse>(&mut guest)) => res,
+            res = tokio::time::timeout_at(deadline, guest_reader.read_frame::<AgentResponse>()) => res,
         };
 
         match frame_res {
@@ -628,9 +713,353 @@ where
     }
 }
 
-async fn forward_sync_to_guest<S>(client: &mut S, vsock_socket: &Path) -> Result<(), ProtoError>
+async fn handle_mock_pty<R, W>(
+    client_reader: &mut FrameReader<R>,
+    client_wr: &mut W,
+    driver: &MockVmDriver,
+    handle: &VmHandle,
+    pty_req: PtyOpenRequest,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProtoError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut session = match driver.open_pty(handle, &pty_req).await {
+        Ok(s) => s,
+        Err(err) => {
+            write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::ExecFailed,
+                    message: err.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    write_frame(client_wr, &ShimResponse::PtyOpened).await?;
+    let mut input_closed = false;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            let _ = session.writer.close().await;
+            let _ = write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "sandbox is shutting down".into(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = session.writer.close().await;
+                    let _ = write_frame(
+                        client_wr,
+                        &ShimResponse::Error {
+                            code: ProtoErrorCode::Internal,
+                            message: "sandbox is shutting down".into(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            ev = session.reader.next_event() => {
+                match ev {
+                    Ok(Some(PtyOutputEvent::Data(data))) => {
+                        write_frame(client_wr, &ShimResponse::PtyOutput { data }).await?;
+                    }
+                    Ok(Some(PtyOutputEvent::Exit { exit_code })) => {
+                        write_frame(client_wr, &ShimResponse::PtyExit { exit_code }).await?;
+                        return Ok(());
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(err) => {
+                        write_frame(
+                            client_wr,
+                            &ShimResponse::Error {
+                                code: ProtoErrorCode::Internal,
+                                message: err.to_string(),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            frame = client_reader.read_frame::<ShimRequest>(), if !input_closed => {
+                match frame {
+                    Ok(Some(ShimRequest::PtyInput { data })) => {
+                        if data.len() > MAX_PTY_CHUNK_BYTES {
+                            let _ = session.writer.close().await;
+                            write_frame(
+                                client_wr,
+                                &ShimResponse::Error {
+                                    code: ProtoErrorCode::InvalidRequest,
+                                    message: format!(
+                                        "pty input chunk exceeds maximum ({MAX_PTY_CHUNK_BYTES} bytes)"
+                                    ),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        if session.writer.write_input(data).await.is_err() {
+                            input_closed = true;
+                        }
+                    }
+                    Ok(Some(ShimRequest::PtyResize { cols, rows })) => {
+                        if session.writer.resize(cols, rows).await.is_err() {
+                            input_closed = true;
+                        }
+                    }
+                    Ok(Some(ShimRequest::PtyClose)) | Ok(None) | Err(_) => {
+                        let _ = session.writer.close().await;
+                        return Ok(());
+                    }
+                    Ok(Some(_)) => {
+                        let _ = session.writer.close().await;
+                        write_frame(
+                            client_wr,
+                            &ShimResponse::Error {
+                                code: ProtoErrorCode::InvalidRequest,
+                                message: "unexpected request during active PTY session".into(),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn forward_pty_to_guest<R, W>(
+    client_reader: &mut FrameReader<R>,
+    client_wr: &mut W,
+    vsock_socket: &Path,
+    pty_req: PtyOpenRequest,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProtoError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut guest = match connect_agent_session(vsock_socket).await {
+        Ok(s) => s,
+        Err(err) => {
+            write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("failed connecting to guest fleet-agent: {err}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let open_resp = timeout(GUEST_SYNC_TIMEOUT, async {
+        write_frame(&mut guest, &AgentRequest::PtyOpen(pty_req)).await?;
+        read_frame::<_, AgentResponse>(&mut guest).await
+    })
+    .await;
+
+    match open_resp {
+        Ok(Ok(Some(AgentResponse::PtyOpened))) => {
+            write_frame(client_wr, &ShimResponse::PtyOpened).await?;
+        }
+        Ok(Ok(Some(AgentResponse::Error { code, message }))) => {
+            write_frame(client_wr, &ShimResponse::Error { code, message }).await?;
+            return Ok(());
+        }
+        Ok(Ok(other)) => {
+            write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("unexpected guest pty_open frame: {other:?}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        Ok(Err(err)) => {
+            write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: format!("guest pty_open error: {err}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "guest pty_open timed out".into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let (guest_rd, mut guest_wr) = tokio::io::split(guest);
+    let mut guest_reader = FrameReader::new(guest_rd);
+    let mut input_closed = false;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            let _ = timeout(
+                Duration::from_millis(500),
+                write_frame(&mut guest_wr, &AgentRequest::PtyClose),
+            )
+            .await;
+            let _ = write_frame(
+                client_wr,
+                &ShimResponse::Error {
+                    code: ProtoErrorCode::Internal,
+                    message: "sandbox is shutting down".into(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = timeout(
+                        Duration::from_millis(500),
+                        write_frame(&mut guest_wr, &AgentRequest::PtyClose),
+                    )
+                    .await;
+                    let _ = write_frame(
+                        client_wr,
+                        &ShimResponse::Error {
+                            code: ProtoErrorCode::Internal,
+                            message: "sandbox is shutting down".into(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            guest_frame = guest_reader.read_frame::<AgentResponse>() => {
+                match guest_frame {
+                    Ok(Some(AgentResponse::PtyOutput { data })) => {
+                        write_frame(client_wr, &ShimResponse::PtyOutput { data }).await?;
+                    }
+                    Ok(Some(AgentResponse::PtyExit { exit_code })) => {
+                        write_frame(client_wr, &ShimResponse::PtyExit { exit_code }).await?;
+                        return Ok(());
+                    }
+                    Ok(Some(AgentResponse::Error { code, message })) => {
+                        write_frame(client_wr, &ShimResponse::Error { code, message }).await?;
+                        return Ok(());
+                    }
+                    Ok(None) => return Ok(()),
+                    Ok(other) => {
+                        write_frame(
+                            client_wr,
+                            &ShimResponse::Error {
+                                code: ProtoErrorCode::Internal,
+                                message: format!("unexpected guest PTY frame: {other:?}"),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        write_frame(
+                            client_wr,
+                            &ShimResponse::Error {
+                                code: ProtoErrorCode::Internal,
+                                message: format!("guest PTY stream error: {err}"),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            client_frame = client_reader.read_frame::<ShimRequest>(), if !input_closed => {
+                match client_frame {
+                    Ok(Some(ShimRequest::PtyInput { data })) => {
+                        if data.len() > MAX_PTY_CHUNK_BYTES {
+                            let _ = timeout(
+                                Duration::from_millis(500),
+                                write_frame(&mut guest_wr, &AgentRequest::PtyClose),
+                            )
+                            .await;
+                            write_frame(
+                                client_wr,
+                                &ShimResponse::Error {
+                                    code: ProtoErrorCode::InvalidRequest,
+                                    message: format!(
+                                        "pty input chunk exceeds maximum ({MAX_PTY_CHUNK_BYTES} bytes)"
+                                    ),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        if write_frame(&mut guest_wr, &AgentRequest::PtyInput { data }).await.is_err() {
+                            input_closed = true;
+                        }
+                    }
+                    Ok(Some(ShimRequest::PtyResize { cols, rows })) => {
+                        if write_frame(&mut guest_wr, &AgentRequest::PtyResize { cols, rows }).await.is_err() {
+                            input_closed = true;
+                        }
+                    }
+                    Ok(Some(ShimRequest::PtyClose)) | Ok(None) | Err(_) => {
+                        let _ = timeout(
+                            Duration::from_millis(500),
+                            write_frame(&mut guest_wr, &AgentRequest::PtyClose),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    Ok(Some(_)) => {
+                        let _ = timeout(
+                            Duration::from_millis(500),
+                            write_frame(&mut guest_wr, &AgentRequest::PtyClose),
+                        )
+                        .await;
+                        write_frame(
+                            client_wr,
+                            &ShimResponse::Error {
+                                code: ProtoErrorCode::InvalidRequest,
+                                message: "unexpected request during active PTY session".into(),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn forward_sync_to_guest<W>(client: &mut W, vsock_socket: &Path) -> Result<(), ProtoError>
+where
+    W: AsyncWrite + Unpin,
 {
     let mut guest = match connect_agent_session(vsock_socket).await {
         Ok(s) => s,

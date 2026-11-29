@@ -715,3 +715,208 @@ async fn full_lifecycle_workspace_cow_snapshots_fork_diff_export_and_reconcile()
     assert_eq!(rec_st, StatusCode::OK);
     Ok(())
 }
+
+async fn write_ws_client_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    header.extend_from_slice(&mask);
+    writer.write_all(&header).await?;
+    let masked: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ mask[i % 4])
+        .collect();
+    writer.write_all(&masked).await?;
+    writer.flush().await
+}
+
+async fn read_ws_server_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).await?;
+    let opcode = head[0] & 0x0f;
+    let len_byte = head[1] & 0x7f;
+    let len = match len_byte {
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await?;
+            usize::try_from(u64::from_be_bytes(ext)).unwrap_or(0)
+        }
+        n => usize::from(n),
+    };
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok((opcode, payload))
+}
+
+async fn ws_handshake(
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    owner: Option<&str>,
+) -> Result<(String, tokio::net::TcpStream), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    );
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    if let Some(o) = owner {
+        req.push_str(&format!("X-Fleet-Owner: {o}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            break;
+        }
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8_lossy(&header_buf).into_owned();
+    Ok((header_str, stream))
+}
+
+#[tokio::test]
+async fn pty_websocket_enforces_auth_owner_validation_and_streams_full_duplex()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = build_harness()?;
+    let (created, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        Some(json!({ "id": "sbx-pty-ws" })),
+    )
+    .await?;
+    assert_eq!(created, StatusCode::CREATED);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = h.app.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Missing auth -> 401.
+    let (resp_401, _) =
+        ws_handshake(addr, "/v1/sandboxes/sbx-pty-ws/pty", None, Some("alice")).await?;
+    assert!(resp_401.starts_with("HTTP/1.1 401"), "got: {resp_401}");
+
+    // Wrong owner -> 403 Forbidden.
+    let (resp_403, _) = ws_handshake(
+        addr,
+        "/v1/sandboxes/sbx-pty-ws/pty",
+        Some(TEST_TOKEN),
+        Some("bob"),
+    )
+    .await?;
+    assert!(resp_403.starts_with("HTTP/1.1 403"), "got: {resp_403}");
+
+    // Invalid cols=0 -> 400.
+    let (resp_400, _) = ws_handshake(
+        addr,
+        "/v1/sandboxes/sbx-pty-ws/pty?cols=0&rows=24",
+        Some(TEST_TOKEN),
+        Some("alice"),
+    )
+    .await?;
+    assert!(resp_400.starts_with("HTTP/1.1 400"), "got: {resp_400}");
+
+    // Valid authenticated WebSocket PTY session -> 101 Switching Protocols.
+    let (resp_101, mut stream) = ws_handshake(
+        addr,
+        "/v1/sandboxes/sbx-pty-ws/pty?cols=80&rows=24",
+        Some(TEST_TOKEN),
+        Some("alice"),
+    )
+    .await?;
+    assert!(resp_101.starts_with("HTTP/1.1 101"), "got: {resp_101}");
+
+    write_ws_client_frame(
+        &mut stream,
+        0x1,
+        br#"{"type":"resize","cols":132,"rows":42}"#,
+    )
+    .await?;
+    write_ws_client_frame(&mut stream, 0x2, b"stty size\necho ws-pty-ok\nexit 3\n").await?;
+
+    let mut collected = Vec::new();
+    let mut exit_code: Option<i32> = None;
+    loop {
+        let (opcode, payload) = read_ws_server_frame(&mut stream).await?;
+        match opcode {
+            0x2 => collected.extend_from_slice(&payload),
+            0x1 => {
+                let msg: Value = serde_json::from_slice(&payload)?;
+                if msg["type"] == "exit" {
+                    exit_code = msg["exit_code"].as_i64().map(|v| v as i32);
+                    break;
+                }
+            }
+            0x8 => break,
+            _ => {}
+        }
+    }
+
+    let text = String::from_utf8_lossy(&collected);
+    assert_eq!(exit_code, Some(3));
+    assert!(text.contains("42 132"), "expected '42 132' in {text:?}");
+    assert!(
+        text.contains("ws-pty-ok"),
+        "expected 'ws-pty-ok' in {text:?}"
+    );
+
+    // Stopped sandbox must reject PTY upgrade with 409 Conflict.
+    let (stopped, _, _) = send(
+        &h.app,
+        Method::POST,
+        "/v1/sandboxes/sbx-pty-ws/stop",
+        Some(TEST_TOKEN),
+        Some("alice"),
+        None,
+    )
+    .await?;
+    assert_eq!(stopped, StatusCode::OK);
+    let (resp_409, _) = ws_handshake(
+        addr,
+        "/v1/sandboxes/sbx-pty-ws/pty",
+        Some(TEST_TOKEN),
+        Some("alice"),
+    )
+    .await?;
+    assert!(resp_409.starts_with("HTTP/1.1 409"), "got: {resp_409}");
+
+    server_task.abort();
+    Ok(())
+}

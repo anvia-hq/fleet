@@ -20,9 +20,18 @@ fleet-net.workspace = true
 fleet-proto.workspace = true
 fleet-storage.workspace = true
 fleet-vmm.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync"] }
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+# Only the narrow Unix TTY raw-mode/winsize adapter in `terminal.rs` uses `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
