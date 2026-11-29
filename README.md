@@ -27,9 +27,11 @@ curl -fsSL https://raw.githubusercontent.com/anvia-hq/fleet/main/scripts/install
 The installer detects your platform (macOS on Apple Silicon, Linux x86_64 or aarch64), downloads the latest release, verifies its SHA-256 checksum, and installs it to `~/.local/fleet/bin`. It prints the `PATH` line to add and any remaining setup. You can [read the script](./scripts/install.sh) first.
 
 ```sh
-# Pin a version or change the install location
-curl -fsSL https://raw.githubusercontent.com/anvia-hq/fleet/main/scripts/install.sh | FLEET_VERSION=0.1.0 FLEET_INSTALL_DIR=/opt/fleet sh
+# Pin a version or choose a different install directory (a directory dedicated to fleet)
+curl -fsSL https://raw.githubusercontent.com/anvia-hq/fleet/main/scripts/install.sh | FLEET_VERSION=0.1.0 FLEET_INSTALL_DIR="$HOME/fleet" sh
 ```
+
+The installer only ever replaces a `bin/` it created itself, so re-running it upgrades in place and it will refuse a directory that already holds someone else's `bin/`. Linux release binaries need a glibc-based distribution (Ubuntu, Debian, Fedora, and similar); Alpine and other musl systems are not supported by the release builds.
 
 ### Set up a backend
 
@@ -42,10 +44,10 @@ brew install libkrun
 export FLEET_DRIVER=libkrun     # add to your shell profile
 ```
 
-**Linux (KVM)** uses Firecracker. You need read/write access to `/dev/kvm` (for example, membership in the `kvm` group), a [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) binary, an uncompressed Linux kernel (`vmlinux`), and an ext4 rootfs with the fleet guest agent inside. The installer ships the guest agent; build a rootfs from any unpacked Linux root filesystem with the script in this repo (needs `e2fsprogs`):
+**Linux (KVM)** uses Firecracker. You need read/write access to `/dev/kvm` (for example, membership in the `kvm` group), a [Firecracker](https://github.com/firecracker-microvm/firecracker/releases) binary, an uncompressed Linux kernel (`vmlinux`), and an ext4 rootfs with the fleet guest agent inside. The installer ships the guest agent; build a rootfs from any unpacked Linux root filesystem with the script in this repo (needs `bash` and `e2fsprogs`):
 
 ```sh
-git clone https://github.com/anvia-hq/fleet && cd fleet
+git clone --depth 1 https://github.com/anvia-hq/fleet && cd fleet
 ./scripts/build-firecracker-rootfs.sh \
   --rootfs-dir /path/to/unpacked-alpine-rootfs \
   --agent-bin ~/.local/fleet/bin/fleet-agent-linux-x86_64 \
@@ -150,7 +152,7 @@ Its source lives in [`skills/fleet-sandbox/`](./skills/fleet-sandbox/SKILL.md).
 | Host | Backend | Notes |
 | --- | --- | --- |
 | macOS (Apple Silicon) | `libkrun` on Hypervisor.framework | CoW via APFS `clonefile` |
-| Linux (KVM) | `libkrun` | CoW via reflink / overlayfs |
+| Linux (KVM) | `libkrun` (build from source) | CoW via reflink / overlayfs |
 | Linux (KVM) | Firecracker | Adds live memory-state snapshots and RAM forks |
 
 Windows hosts are not supported.
