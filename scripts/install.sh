@@ -5,9 +5,10 @@
 #
 # Environment:
 #   FLEET_VERSION        Release to install, e.g. 0.1.0 or v0.1.0 (default: latest release)
-#   FLEET_INSTALL_DIR    Absolute directory dedicated to fleet (default: $HOME/.local/fleet).
-#                        Binaries are installed to <dir>/bin. The installer only replaces a
-#                        <dir>/bin that it created itself and refuses any other existing bin/.
+#   FLEET_INSTALL_DIR    Directory dedicated to fleet (default: $HOME/.local/fleet); relative
+#                        paths resolve against the current directory. Binaries are installed to
+#                        <dir>/bin. The installer only replaces a <dir>/bin that it created and
+#                        that still holds only the files it installed; anything else is refused.
 #   FLEET_DOWNLOAD_BASE  Override the download base URL (mirrors and testing; relaxes HTTPS-only)
 #
 # All logic lives in main(), invoked on the last line, so a truncated `curl | sh` is a parse
@@ -87,6 +88,19 @@ resolve_install_dir() {
   done
   [ -n "${dir}" ] || fail "refusing to install into /; set FLEET_INSTALL_DIR to a dedicated directory"
   echo "${dir}"
+}
+
+# True when every entry in $1 is the marker or a file the installer recorded in the marker.
+bin_is_ours() {
+  dir="$1"
+  [ -f "${dir}/${MARKER}" ] || return 1
+  for entry in "${dir}"/* "${dir}"/.[!.]*; do
+    if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then continue; fi
+    name="${entry##*/}"
+    if [ "${name}" = "${MARKER}" ]; then continue; fi
+    grep -qxF -- "${name}" "${dir}/${MARKER}" || return 1
+  done
+  return 0
 }
 
 sha256_of() {
@@ -170,9 +184,13 @@ main() {
   mkdir -p -- "${INSTALL_DIR}" 2>/dev/null || fail "cannot create ${INSTALL_DIR}"
   [ -d "${INSTALL_DIR}" ] && [ -w "${INSTALL_DIR}" ] || fail "${INSTALL_DIR} is not a writable directory"
   if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
-    if [ ! -f "${BIN_DIR}/${MARKER}" ]; then
-      rmdir -- "${BIN_DIR}" 2>/dev/null ||
-        fail "${BIN_DIR} exists and was not created by this installer; set FLEET_INSTALL_DIR to a dedicated directory (default: \$HOME/.local/fleet)"
+    if [ -f "${BIN_DIR}/${MARKER}" ]; then
+      bin_is_ours "${BIN_DIR}" ||
+        fail "${BIN_DIR} contains files that this installer did not put there; set FLEET_INSTALL_DIR to a dedicated directory (default: \$HOME/.local/fleet)"
+    elif [ -d "${BIN_DIR}" ] && [ ! -L "${BIN_DIR}" ] && [ -z "$(ls -A "${BIN_DIR}")" ]; then
+      : # an empty bin/ is safe to adopt
+    else
+      fail "${BIN_DIR} exists and was not created by this installer; set FLEET_INSTALL_DIR to a dedicated directory (default: \$HOME/.local/fleet)"
     fi
   fi
 
@@ -203,20 +221,31 @@ main() {
   STAGE_DIR="${INSTALL_DIR}/.bin.new.$$"
   rm -rf -- "${STAGE_DIR}"
   cp -R "${src_bin}" "${STAGE_DIR}" || fail "could not copy files into ${INSTALL_DIR}"
-  printf '%s\n' "${VERSION}" >"${STAGE_DIR}/${MARKER}"
-  "${STAGE_DIR}/fleet" --version >/dev/null 2>&1 ||
-    fail "the downloaded fleet binary does not run on this system (on Linux an older glibc is the usual cause); nothing was installed"
+  {
+    printf '# fleet %s\n' "${VERSION}"
+    for entry in "${STAGE_DIR}"/*; do printf '%s\n' "${entry##*/}"; done
+  } >"${STAGE_DIR}/${MARKER}"
+  if ! smoke_output="$("${STAGE_DIR}/fleet" --version 2>&1)"; then
+    fail "the downloaded fleet binary does not run on this system; nothing was installed. Output: ${smoke_output} (on Linux an older glibc is a common cause; a noexec mount is another)"
+  fi
 
   old_dir="${INSTALL_DIR}/.bin.old.$$"
-  if [ -e "${BIN_DIR}" ]; then
-    mv -- "${BIN_DIR}" "${old_dir}" || fail "could not replace the existing install in ${BIN_DIR}"
+  if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
+    if [ -f "${BIN_DIR}/${MARKER}" ]; then
+      mv -- "${BIN_DIR}" "${old_dir}" || fail "could not replace the existing install in ${BIN_DIR}"
+    else
+      rmdir -- "${BIN_DIR}" || fail "could not replace the empty directory ${BIN_DIR}"
+    fi
   fi
   if ! mv -- "${STAGE_DIR}" "${BIN_DIR}"; then
-    if [ -e "${old_dir}" ]; then mv -- "${old_dir}" "${BIN_DIR}" || true; fi
+    if [ -e "${old_dir}" ]; then
+      mv -- "${old_dir}" "${BIN_DIR}" ||
+        fail "could not move the new install into place, and the previous install is saved at ${old_dir}"
+    fi
     fail "could not move the new install into place"
   fi
   STAGE_DIR=""
-  rm -rf -- "${old_dir}"
+  rm -rf -- "${old_dir}" || say "warning: could not remove ${old_dir}; you can delete it manually"
 
   say ""
   say "Installed: ${BIN_DIR}"
