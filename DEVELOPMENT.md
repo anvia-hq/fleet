@@ -179,6 +179,22 @@ nix build .#fleet-agent-musl   # Static Linux musl guest agent (Linux hosts)
 
 When changing native dependencies, guest cross-compilation targets, or packaging, update `flake.nix` alongside the Cargo files.
 
+## Cutting a Release
+
+The version has a single source of truth: `version` under `[workspace.package]` in `Cargo.toml`. Every crate inherits it (`version.workspace = true`), and `flake.nix` reads it from there.
+
+```sh
+# 1. Bump the version in Cargo.toml (and commit the resulting Cargo.lock change)
+# 2. Verify locally
+./scripts/check-release-version.sh v0.2.0
+# 3. Merge to main, then tag and push the tag
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which fails fast if the tag does not equal `v<Cargo.toml version>`, then builds the Linux (x86_64, aarch64) and macOS (arm64) archives and publishes a GitHub Release with `SHA256SUMS` and generated notes. CI also runs `scripts/check-release-version.sh` on every push to catch a crate that stops inheriting the workspace version.
+
+A manual `workflow_dispatch` run builds the archives as workflow artifacts without publishing; its `version` input is only an archive label and defaults to the Cargo.toml version.
+
 ## Conventions
 
 - `unsafe_code = "forbid"` by default; `unsafe` is allowed only in narrow FFI/syscall adapters with `// SAFETY:` comments.

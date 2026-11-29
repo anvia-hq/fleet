@@ -31,6 +31,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check workspace version consistency
+        run: ./scripts/check-release-version.sh
       - name: Check shell scripts
         run: |
           shopt -s nullglob

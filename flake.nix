@@ -11,6 +11,8 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
+      # Single source of truth: the workspace version in Cargo.toml.
+      workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
       eachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
@@ -19,7 +21,7 @@
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "fleet";
-            version = "0.1.0";
+            version = workspaceVersion;
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             # Build all workspace binaries: fleet, fleet-shim, fleet-server, fleet-mcp, fleet-agent.
@@ -36,7 +38,7 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           fleet-agent-musl = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
             pname = "fleet-agent";
-            version = "0.1.0";
+            version = workspaceVersion;
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [
