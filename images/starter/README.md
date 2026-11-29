@@ -9,16 +9,15 @@ fleet create --id dev --image ghcr.io/anvia-hq/fleet-starter:latest --cpu 2 --me
 fleet exec dev -- node --version
 ```
 
-Use at least `--mem 2048` if you run the browser. The image is about 3.2 GB uncompressed (about
-0.9 GB to download), so the first pull takes a while; later creates reuse the cached image and
-start in about a second.
+Use at least `--mem 2048` if you run the browser. The image is roughly 3 GB uncompressed (under 1 GB to download), so the first pull takes a while;
+later creates reuse the cached image and start quickly.
 
 ## What is inside
 
 | Area | Tools |
 | --- | --- |
 | Source control | `git`, `gh` (GitHub CLI), `openssh-client` |
-| JavaScript | Node.js 22 (latest LTS release), `npm`, `pnpm`, `bun` |
+| JavaScript | Node.js 22, `npm`, `pnpm`, `bun` |
 | Python | `python3` (also `python`), `pip`, `uv`, `venv` |
 | PHP | `php-cli`, `composer` |
 | Search and data | `rg` (ripgrep), `jq`, `curl`, `unzip` |
@@ -51,5 +50,8 @@ docker build -t fleet-starter:local images/starter
 
 CI (`.github/workflows/starter-image.yml`) builds `linux/amd64` and `linux/arm64` on native runners.
 Pull requests build and smoke-test only; pushes to `main` publish `latest` and `sha-<commit>` to
-GHCR. Versions of Node, pnpm, `gh`, `uv`, and Playwright track their latest stable releases at build
-time, so rebuilds pick up updates.
+GHCR.
+
+Node, pnpm, bun, uv, and Playwright are pinned by `ARG` at the top of the Dockerfile to the versions
+that were tested in a real fleet VM; bump them deliberately and re-test. `gh`, ffmpeg, PHP, and
+Composer come from their apt repositories and follow Ubuntu and GitHub CLI releases at build time.
