@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use fleet_core::{
     BackendAbiVersion, Clock, CoreError, EgressPolicy, ExecChunkSink, ExecOutcome, ForkOptions,
-    ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, SandboxConfig,
-    SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore,
-    StorageDriver, StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff,
-    WorkspaceMountMode,
+    ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver, PtySession, ResourceLimits,
+    SandboxConfig, SandboxRecord, SandboxSource, SandboxState, Snapshot, SnapshotOptions,
+    SnapshotStore, StorageDriver, StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec,
+    WorkspaceDiff, WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -52,6 +52,14 @@ pub struct LeaseUpdate {
     pub idle_timeout_ms: Option<Option<u64>>,
     /// Heartbeat: counts as activity now (only while `Running`).
     pub touch: bool,
+}
+
+/// A sandbox record plus the non-secret limits persisted for it, for read-only monitoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxOverview {
+    pub record: SandboxRecord,
+    /// `None` for rows created before limits were persisted.
+    pub limits: Option<ResourceLimits>,
 }
 
 /// Core runtime orchestrator shared by `fleet-cli` and future `fleet-server`.
@@ -438,6 +446,22 @@ impl FleetEngine {
     pub async fn list(&self, owner: Option<&OwnerId>) -> Result<Vec<SandboxRecord>, CoreError> {
         let entries = self.store.list(owner).await?;
         Ok(entries.into_iter().map(|e| e.record).collect())
+    }
+
+    /// Read-only monitoring view: each sandbox record with its persisted resource limits (when
+    /// known). Never mutates state, so it is safe to poll from a dashboard.
+    pub async fn list_overview(
+        &self,
+        owner: Option<&OwnerId>,
+    ) -> Result<Vec<SandboxOverview>, CoreError> {
+        let entries = self.store.list(owner).await?;
+        Ok(entries
+            .into_iter()
+            .map(|e| SandboxOverview {
+                limits: e.config.map(|c| c.limits),
+                record: e.record,
+            })
+            .collect())
     }
 
     pub async fn exec(
@@ -2003,6 +2027,36 @@ mod tests {
             engine.start(&id, Some(&bob)).await,
             Err(CoreError::OwnerMismatch { .. })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_overview_pairs_records_with_limits_and_never_mutates() -> Result<(), CoreError> {
+        let clock = Arc::new(FixedClock::new(1_000));
+        let engine = FleetEngine::with_dependencies(
+            Arc::new(MockVmDriver::new()),
+            Arc::new(InMemorySandboxStore::new()),
+            clock.clone(),
+        );
+        let alice = OwnerId::new("alice")?;
+        let mut cfg = test_config("sbx_view", "alice")?;
+        cfg.limits.memory_mib = 768;
+        engine.create(cfg).await?;
+        test_config("sbx_other", "bob")
+            .map(|c| engine.create(c))?
+            .await?;
+
+        // Polling must not count as activity or touch the lease.
+        clock.advance_ms(5_000);
+        let before = engine.list(None).await?;
+        let overview = engine.list_overview(Some(&alice)).await?;
+        let after = engine.list(None).await?;
+        assert_eq!(before, after);
+
+        assert_eq!(overview.len(), 1);
+        assert_eq!(overview[0].record.id.as_str(), "sbx_view");
+        assert_eq!(overview[0].limits.as_ref().map(|l| l.memory_mib), Some(768));
+        assert_eq!(engine.list_overview(None).await?.len(), 2);
         Ok(())
     }
 
