@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "std"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 

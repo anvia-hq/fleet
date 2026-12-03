@@ -5,7 +5,8 @@ use fleet_core::{
     ExecOutcome, ForkOptions, ImageSummary, MemoryRestoreSpec, NetworkAttachment, NetworkDriver,
     NewEvent, PtySession, ResourceLimits, SandboxConfig, SandboxEvent, SandboxRecord,
     SandboxSource, SandboxState, Snapshot, SnapshotOptions, SnapshotStore, StorageDriver,
-    StoredRuntimeConfig, VmCapabilities, VmDriver, VmLaunchSpec, WorkspaceDiff, WorkspaceMountMode,
+    StoredRuntimeConfig, VmCapabilities, VmDriver, VmHandle, VmLaunchSpec, WorkspaceDiff,
+    WorkspaceMountMode,
 };
 use fleet_proto::{
     ExecRequest, ExecResult, FsEntry, OwnerId, PtyOpenRequest, SandboxId, SnapshotId,
@@ -14,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::clock::SystemClock;
-use crate::store::{InMemorySandboxStore, LeaseChange, SandboxStore, StoredSandbox};
+use crate::store::{
+    InMemorySandboxStore, LeaseChange, RowPatch, RuntimePatch, SandboxStore, StoragePaths,
+    StoredSandbox,
+};
 
 /// Sandboxes stuck in transitional states (`Creating`/`Starting`/`Stopping`/`Snapshotting`)
 /// longer than this elapsed duration *in that state* are recovered to `Failed` by `reconcile`.
@@ -225,14 +229,15 @@ impl FleetEngine {
             idle_timeout_ms: Some(config.idle_timeout_ms),
         };
 
-        let mut entry = StoredSandbox {
+        let entry = StoredSandbox {
             record: creating,
             default_exec_timeout_ms: config.limits.default_exec_timeout_ms,
             state_updated_at_ms: now,
             handle: None,
             config: Some(StoredRuntimeConfig::from_config(&config)),
+            version: 0,
         };
-        self.store.insert(entry.clone()).await?;
+        let mut entry = self.store.insert(entry).await?;
 
         if let Some(storage) = &self.storage {
             let prepared = match storage.prepare_rootfs(&config).await {
@@ -248,11 +253,25 @@ impl FleetEngine {
             match prepared {
                 Ok(rootfs) => entry.record.rootfs_path = Some(rootfs),
                 Err(err) => {
-                    self.mark_create_failed(&mut entry, &err).await;
-                    if matches!(err, CoreError::ImageNotFound(_)) {
+                    let won = self.mark_create_failed(&mut entry, &err).await;
+                    if won && matches!(err, CoreError::ImageNotFound(_)) {
                         // A missing image is a caller error that is fixed by pulling; do not leave a
-                        // Failed record behind that blocks retrying with the same ID.
-                        let _ = self.store.remove(&entry.record.id).await;
+                        // Failed record behind that blocks retrying with the same ID. Only a row
+                        // this request still owns is removed, through `Destroyed`.
+                        if let Ok(Some(_)) = self
+                            .store
+                            .transition_if_version(
+                                &entry.record.id,
+                                entry.version,
+                                SandboxState::Failed,
+                                SandboxState::Destroyed,
+                                RowPatch::default(),
+                                self.clock.now_ms(),
+                            )
+                            .await
+                        {
+                            let _ = self.store.remove(&entry.record.id).await;
+                        }
                     }
                     return Err(err);
                 }
@@ -364,43 +383,78 @@ impl FleetEngine {
                 .storage
                 .as_ref()
                 .map(|storage| storage.persistent_disk_path(&config.id)),
+            sandbox_dir: self
+                .storage
+                .as_ref()
+                .map(|storage| storage.sandbox_dir(&config.id)),
         });
 
-        entry.record.state = entry.record.state.transition_to(SandboxState::Starting)?;
-        entry.state_updated_at_ms = self.clock.now_ms();
-        if let Err(err) = self.store.update(entry.clone()).await {
-            if let Some(network) = &self.network {
-                let _ = network.detach(&config.id).await;
+        let prepared_paths = StoragePaths {
+            rootfs_path: entry.record.rootfs_path.clone(),
+            workspace_path: entry.record.workspace_path.clone(),
+            workspace_fork_path: entry.record.workspace_fork_path.clone(),
+        };
+        let claimed = self
+            .store
+            .transition_if_version(
+                &config.id,
+                entry.version,
+                SandboxState::Creating,
+                SandboxState::Starting,
+                RowPatch {
+                    storage: Some(prepared_paths),
+                    ..RowPatch::default()
+                },
+                self.clock.now_ms(),
+            )
+            .await;
+        entry = match claimed {
+            Ok(Some(row)) => row,
+            other => {
+                // The reconciler or another request changed the row while storage was being
+                // prepared. What was prepared is only ours to clean up if the row is gone.
+                self.abandon_create(&config.id, None).await;
+                return Err(match other {
+                    Err(err) => err,
+                    Ok(_) => CoreError::ConcurrentModification {
+                        sandbox_id: config.id.clone(),
+                    },
+                });
             }
-            if let Some(storage) = &self.storage {
-                let _ = storage.cleanup_sandbox(&config.id).await;
-            }
-            return Err(err);
-        }
+        };
 
         match self.driver.start(&runtime_config).await {
             Ok(handle) => {
                 let started_now = self.clock.now_ms();
-                entry.record.state = entry.record.state.transition_to(SandboxState::Running)?;
-                entry.record.driver.clone_from(&handle.driver);
-                entry.record.shim_pid = handle.pid;
-                entry
-                    .record
-                    .control_socket
-                    .clone_from(&handle.control_socket);
-                entry.record.last_active_at_ms = started_now;
-                entry.state_updated_at_ms = started_now;
-                entry.handle = Some(handle.clone());
-                if let Err(err) = self.store.update(entry.clone()).await {
-                    let _ = self.driver.stop(&handle).await;
-                    if let Some(network) = &self.network {
-                        let _ = network.detach(&config.id).await;
+                let committed = self
+                    .store
+                    .transition_if_version(
+                        &config.id,
+                        entry.version,
+                        SandboxState::Starting,
+                        SandboxState::Running,
+                        RowPatch {
+                            runtime: RuntimePatch::Set(handle.clone()),
+                            last_active_at_ms: Some(started_now),
+                            ..RowPatch::default()
+                        },
+                        started_now,
+                    )
+                    .await;
+                entry = match committed {
+                    Ok(Some(row)) => row,
+                    other => {
+                        // A stop, the reconciler or a destroy won while the VM was booting: the
+                        // VM this request booted must not keep running unrecorded.
+                        self.abandon_create(&config.id, Some(&handle)).await;
+                        return Err(match other {
+                            Err(err) => err,
+                            Ok(_) => CoreError::ConcurrentModification {
+                                sandbox_id: config.id.clone(),
+                            },
+                        });
                     }
-                    if let Some(storage) = &self.storage {
-                        let _ = storage.cleanup_sandbox(&config.id).await;
-                    }
-                    return Err(err);
-                }
+                };
                 info!(sandbox_id = %entry.record.id, driver = %entry.record.driver, "sandbox started");
                 let origin = match &entry.record.source {
                     SandboxSource::Image { reference } => format!("image {reference}"),
@@ -424,23 +478,76 @@ impl FleetEngine {
         }
     }
 
-    async fn mark_create_failed(&self, entry: &mut StoredSandbox, cause: &CoreError) {
+    /// Cleans up after a `create` whose versioned write lost (ADR 0013): stops the VM it booted,
+    /// and detaches networking and deletes storage only when the row is gone. A row that still
+    /// exists belongs to whichever operation changed it, together with its disk.
+    async fn abandon_create(&self, id: &SandboxId, booted: Option<&VmHandle>) {
+        if let Some(handle) = booted {
+            let _ = self.driver.stop(handle).await;
+        }
+        if matches!(self.store.get(id).await, Ok(None)) {
+            if let Some(network) = &self.network {
+                let _ = network.detach(id).await;
+            }
+            let _ = self.release_storage(id).await;
+        }
+        warn!(sandbox_id = %id, "sandbox create abandoned: changed by another operation");
+    }
+
+    /// Stops every VM registered in the sandbox's directory (ADR 0014), including VMs no row or
+    /// request records: one booted by an engine process that died, or one a failed `stop` lost.
+    async fn stop_registered_vms(&self, id: &SandboxId) -> Result<(), CoreError> {
+        if let Some(storage) = &self.storage {
+            self.driver
+                .stop_registered(&storage.sandbox_dir(id))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a sandbox's storage, first stopping every VM registered in it. The storage driver
+    /// refuses to delete while a VM still holds the directory, so no disk is deleted under a VM.
+    async fn release_storage(&self, id: &SandboxId) -> Result<(), CoreError> {
+        if let Some(storage) = &self.storage {
+            self.stop_registered_vms(id).await?;
+            storage.cleanup_sandbox(id).await?;
+        }
+        Ok(())
+    }
+
+    /// Marks a failed `create` as `Failed` with a versioned write, then, only if that write won,
+    /// detaches networking and deletes the sandbox's storage. Returns whether it won.
+    async fn mark_create_failed(&self, entry: &mut StoredSandbox, cause: &CoreError) -> bool {
+        let failed = self
+            .store
+            .transition_if_version(
+                &entry.record.id,
+                entry.version,
+                entry.record.state,
+                SandboxState::Failed,
+                RowPatch {
+                    runtime: RuntimePatch::Clear,
+                    storage: Some(StoragePaths {
+                        rootfs_path: None,
+                        workspace_path: entry.record.workspace_path.clone(),
+                        workspace_fork_path: None,
+                    }),
+                    ..RowPatch::default()
+                },
+                self.clock.now_ms(),
+            )
+            .await;
+        let Ok(Some(row)) = failed else {
+            warn!(sandbox_id = %entry.record.id, error = %cause, "sandbox create failed after another operation changed it");
+            return false;
+        };
+        *entry = row;
         if let Some(network) = &self.network {
             let _ = network.detach(&entry.record.id).await;
         }
-        if let Some(storage) = &self.storage {
-            let _ = storage.cleanup_sandbox(&entry.record.id).await;
+        if let Err(err) = self.release_storage(&entry.record.id).await {
+            warn!(sandbox_id = %entry.record.id, error = %err, "failed releasing storage of failed create");
         }
-        if let Ok(failed) = entry.record.state.transition_to(SandboxState::Failed) {
-            entry.record.state = failed;
-        }
-        entry.state_updated_at_ms = self.clock.now_ms();
-        entry.record.rootfs_path = None;
-        entry.record.workspace_fork_path = None;
-        entry.record.shim_pid = None;
-        entry.record.control_socket = None;
-        entry.handle = None;
-        let _ = self.store.update(entry.clone()).await;
         warn!(sandbox_id = %entry.record.id, error = %cause, "sandbox create failed");
         // A missing image is a caller error fixed by pulling, and its record is removed right
         // after this call, so it is not an alert-worthy event about a sandbox that will not exist.
@@ -453,6 +560,7 @@ impl FleetEngine {
             )
             .await;
         }
+        true
     }
 
     /// Lightweight checkout probe used by `WarmPool`: verifies the sandbox is `Running`,
@@ -650,7 +758,8 @@ impl FleetEngine {
             });
         }
 
-        let was_running = match entry.record.state {
+        // The row this snapshot claimed (`Running -> Snapshotting`); `None` for a stopped sandbox.
+        let claimed = match entry.record.state {
             SandboxState::Running => {
                 let claimed = self
                     .store
@@ -662,16 +771,16 @@ impl FleetEngine {
                         false,
                     )
                     .await?;
-                if claimed.is_none() {
+                let Some(claimed) = claimed else {
                     return Err(CoreError::UnexpectedState {
                         sandbox_id: sandbox_id.clone(),
                         state: entry.record.state,
                         expected: "running (unchanged for snapshotting)",
                     });
-                }
-                true
+                };
+                Some(claimed)
             }
-            SandboxState::Stopped => false,
+            SandboxState::Stopped => None,
             other => {
                 return Err(CoreError::UnexpectedState {
                     sandbox_id: sandbox_id.clone(),
@@ -681,15 +790,14 @@ impl FleetEngine {
             }
         };
 
+        let handle = claimed.as_ref().and_then(|row| row.handle.clone());
         let result = async {
-            if was_running {
-                if let Some(handle) = &entry.handle {
-                    self.driver.sync_fs(handle).await?;
-                }
+            if let Some(handle) = &handle {
+                self.driver.sync_fs(handle).await?;
             }
 
             let staged_memory = if options.include_memory {
-                let handle = entry.handle.as_ref().ok_or_else(|| {
+                let handle = handle.as_ref().ok_or_else(|| {
                     CoreError::Driver(format!(
                         "running sandbox '{sandbox_id}' is missing a VM handle"
                     ))
@@ -755,15 +863,18 @@ impl FleetEngine {
         }
         .await;
 
-        if was_running {
+        if let Some(claimed) = &claimed {
+            // Hand the sandbox back only if nothing (the reconciler, on a dead or stuck VM) moved
+            // it since the claim.
             let _ = self
                 .store
-                .transition_if_state(
+                .transition_if_version(
                     sandbox_id,
+                    claimed.version,
                     SandboxState::Snapshotting,
                     SandboxState::Running,
+                    RowPatch::default(),
                     self.clock.now_ms(),
-                    false,
                 )
                 .await;
         }
@@ -1049,19 +1160,22 @@ impl FleetEngine {
 
         if let Some(handle) = &stopping.handle {
             if let Err(err) = self.driver.stop(handle).await {
-                if let Some(network) = &self.network {
-                    let _ = network.detach(id).await;
-                }
-                let _ = self
+                let failed = self
                     .store
-                    .transition_if_state(
+                    .transition_if_version(
                         id,
+                        stopping.version,
                         SandboxState::Stopping,
                         SandboxState::Failed,
+                        RowPatch::clear_runtime(),
                         self.clock.now_ms(),
-                        true,
                     )
                     .await;
+                if matches!(failed, Ok(Some(_))) {
+                    if let Some(network) = &self.network {
+                        let _ = network.detach(id).await;
+                    }
+                }
                 warn!(sandbox_id = %id, error = %err, "sandbox stop failed");
                 self.emit(
                     &entry.record.owner_id,
@@ -1079,15 +1193,18 @@ impl FleetEngine {
 
         let stopped = self
             .store
-            .transition_if_state(
+            .transition_if_version(
                 id,
+                stopping.version,
                 SandboxState::Stopping,
                 SandboxState::Stopped,
+                RowPatch::clear_runtime(),
                 self.clock.now_ms(),
-                true,
             )
             .await?
-            .ok_or_else(|| CoreError::SandboxNotFound(id.clone()))?;
+            .ok_or_else(|| CoreError::ConcurrentModification {
+                sandbox_id: id.clone(),
+            })?;
         info!(sandbox_id = %stopped.record.id, "sandbox stopped");
         Ok((stopped.record, true))
     }
@@ -1127,7 +1244,7 @@ impl FleetEngine {
         }
 
         let now = self.clock.now_ms();
-        let Some(mut starting) = self
+        let Some(starting) = self
             .store
             .transition_if_state(
                 id,
@@ -1175,14 +1292,16 @@ impl FleetEngine {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    self.fail_start(id, &record.owner_id, &err).await;
+                    self.fail_start(id, starting.version, &record.owner_id, &err)
+                        .await;
                     return Err(err);
                 }
             }
         } else if !matches!(stored.egress, EgressPolicy::Disabled) {
             let err =
                 CoreError::Network("egress policy requires a configured NetworkDriver".into());
-            self.fail_start(id, &record.owner_id, &err).await;
+            self.fail_start(id, starting.version, &record.owner_id, &err)
+                .await;
             return Err(err);
         }
 
@@ -1208,64 +1327,70 @@ impl FleetEngine {
                 .storage
                 .as_ref()
                 .map(|storage| storage.persistent_disk_path(id)),
+            sandbox_dir: self.storage.as_ref().map(|storage| storage.sandbox_dir(id)),
         });
 
         match self.driver.start(&runtime_config).await {
             Ok(handle) => {
                 let started_now = self.clock.now_ms();
-                starting.record.state =
-                    starting.record.state.transition_to(SandboxState::Running)?;
-                starting.record.driver.clone_from(&handle.driver);
-                starting.record.shim_pid = handle.pid;
-                starting
-                    .record
-                    .control_socket
-                    .clone_from(&handle.control_socket);
-                starting.record.last_active_at_ms = started_now;
-                starting.record.ttl_ms = started_now
-                    .saturating_sub(starting.record.created_at_ms)
-                    .saturating_add(stored.ttl_ms);
-                starting.state_updated_at_ms = started_now;
-                starting.handle = Some(handle.clone());
                 // Only finish if nothing else touched the row while the VM was booting; a stop,
                 // destroy, or reaper transition during `Starting` must win, and then the VM we
-                // just booted has to be torn down again.
-                match self
+                // just booted has to be torn down again. The version, not the state, decides:
+                // a stop and another start in between leave the row `Starting` again.
+                let committed = self
                     .store
-                    .update_if_state(starting.clone(), SandboxState::Starting)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    .transition_if_version(
+                        id,
+                        starting.version,
+                        SandboxState::Starting,
+                        SandboxState::Running,
+                        RowPatch {
+                            runtime: RuntimePatch::Set(handle.clone()),
+                            last_active_at_ms: Some(started_now),
+                            ttl_ms: Some(
+                                started_now
+                                    .saturating_sub(record.created_at_ms)
+                                    .saturating_add(stored.ttl_ms),
+                            ),
+                            ..RowPatch::default()
+                        },
+                        started_now,
+                    )
+                    .await;
+                let running = match committed {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
                         let _ = self.driver.stop(&handle).await;
-                        if let Some(network) = &self.network {
-                            let _ = network.detach(id).await;
+                        // Whoever changed the row now owns its networking, unless it is gone.
+                        if matches!(self.store.get(id).await, Ok(None)) {
+                            if let Some(network) = &self.network {
+                                let _ = network.detach(id).await;
+                            }
                         }
-                        let latest = self.load_owned(id, owner).await?;
-                        return Err(CoreError::UnexpectedState {
+                        return Err(CoreError::ConcurrentModification {
                             sandbox_id: id.clone(),
-                            state: latest.record.state,
-                            expected: "starting (changed while the VM was booting)",
                         });
                     }
                     Err(err) => {
                         let _ = self.driver.stop(&handle).await;
-                        self.fail_start(id, &record.owner_id, &err).await;
+                        self.fail_start(id, starting.version, &record.owner_id, &err)
+                            .await;
                         return Err(err);
                     }
-                }
-                info!(sandbox_id = %id, driver = %starting.record.driver, "sandbox restarted");
+                };
+                info!(sandbox_id = %id, driver = %running.record.driver, "sandbox restarted");
                 self.emit(
-                    &starting.record.owner_id,
+                    &running.record.owner_id,
                     EventKind::SandboxStarted,
                     id.as_str(),
-                    format!("restarted on {}", starting.record.driver),
+                    format!("restarted on {}", running.record.driver),
                 )
                 .await;
-                Ok(starting.record)
+                Ok(running.record)
             }
             Err(err) => {
-                self.fail_start(id, &record.owner_id, &err).await;
+                self.fail_start(id, starting.version, &record.owner_id, &err)
+                    .await;
                 Err(err)
             }
         }
@@ -1273,21 +1398,26 @@ impl FleetEngine {
 
     /// Marks a failed `start` as `Failed` and detaches networking. Unlike `mark_create_failed` it
     /// keeps the sandbox's disk and workspace so nothing the user built is lost before `destroy`.
-    async fn fail_start(&self, id: &SandboxId, owner: &OwnerId, cause: &CoreError) {
+    async fn fail_start(&self, id: &SandboxId, version: u64, owner: &OwnerId, cause: &CoreError) {
         warn!(sandbox_id = %id, error = %cause, "sandbox start failed");
+        let failed = self
+            .store
+            .transition_if_version(
+                id,
+                version,
+                SandboxState::Starting,
+                SandboxState::Failed,
+                RowPatch::clear_runtime(),
+                self.clock.now_ms(),
+            )
+            .await;
+        if !matches!(failed, Ok(Some(_))) {
+            // Another operation moved the sandbox on; its networking is now theirs.
+            return;
+        }
         if let Some(network) = &self.network {
             let _ = network.detach(id).await;
         }
-        let _ = self
-            .store
-            .transition_if_state(
-                id,
-                SandboxState::Starting,
-                SandboxState::Failed,
-                self.clock.now_ms(),
-                true,
-            )
-            .await;
         self.emit(
             owner,
             EventKind::SandboxFailed,
@@ -1421,9 +1551,8 @@ impl FleetEngine {
         if let Some(network) = &self.network {
             let _ = network.detach(id).await;
         }
-        if let Some(storage) = &self.storage {
-            storage.cleanup_sandbox(id).await?;
-        }
+        // A failure here leaves the row `Destroyed`; the reconciler retries the cleanup.
+        self.release_storage(id).await?;
         self.store.remove(id).await?;
         info!(sandbox_id = %id, "sandbox destroyed");
         self.emit(
@@ -1453,18 +1582,24 @@ impl FleetEngine {
                     };
 
                     if !alive {
+                        // Versioned: if the sandbox was stopped and restarted since it was
+                        // listed, the dead handle is the old VM's and the new one is healthy.
                         if self
                             .store
-                            .transition_if_state(
+                            .transition_if_version(
                                 &entry.record.id,
+                                entry.version,
                                 SandboxState::Running,
                                 SandboxState::Failed,
+                                RowPatch::clear_runtime(),
                                 now,
-                                true,
                             )
                             .await?
                             .is_some()
                         {
+                            // The listed handle is dead, but a VM may still hold the directory
+                            // (its shim lost its socket, or it was never recorded).
+                            let _ = self.stop_registered_vms(&entry.record.id).await;
                             if let Some(network) = &self.network {
                                 let _ = network.detach(&entry.record.id).await;
                             }
@@ -1531,21 +1666,27 @@ impl FleetEngine {
                         .saturating_add(STALE_TRANSITION_MS);
 
                     if dead_snapshotting || now >= stale_deadline {
-                        if let Some(handle) = &entry.handle {
-                            let _ = self.driver.stop(handle).await;
-                        }
+                        // Act only once the versioned write wins: the listed handle may belong
+                        // to a VM the row no longer refers to (ADR 0013).
                         if self
                             .store
-                            .transition_if_state(
+                            .transition_if_version(
                                 &entry.record.id,
+                                entry.version,
                                 entry.record.state,
                                 SandboxState::Failed,
+                                RowPatch::clear_runtime(),
                                 now,
-                                true,
                             )
                             .await?
                             .is_some()
                         {
+                            if let Some(handle) = &entry.handle {
+                                let _ = self.driver.stop(handle).await;
+                            }
+                            // Also the VM of a request that booted it but never recorded it,
+                            // e.g. because its engine process died (ADR 0014).
+                            let _ = self.stop_registered_vms(&entry.record.id).await;
                             if let Some(network) = &self.network {
                                 let _ = network.detach(&entry.record.id).await;
                             }
@@ -1563,6 +1704,25 @@ impl FleetEngine {
                             )
                             .await;
                             report.marked_failed.push(entry.record.id);
+                        }
+                    }
+                }
+                SandboxState::Destroyed => {
+                    // `destroy` claimed the row but could not finish deleting its storage (a VM
+                    // would not stop, or the filesystem failed). Retry once the claim is stale,
+                    // so a `destroy` still in progress is left alone.
+                    let stale_deadline = entry
+                        .state_updated_at_ms
+                        .saturating_add(STALE_TRANSITION_MS);
+                    if now >= stale_deadline {
+                        match self.release_storage(&entry.record.id).await {
+                            Ok(()) => {
+                                let _ = self.store.remove(&entry.record.id).await;
+                                info!(sandbox_id = %entry.record.id, "reconciler finished an interrupted destroy");
+                            }
+                            Err(err) => {
+                                warn!(sandbox_id = %entry.record.id, error = %err, "reconciler could not finish destroy");
+                            }
                         }
                     }
                 }
@@ -2535,7 +2695,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_if_state_only_writes_when_the_state_still_matches() -> Result<(), CoreError> {
+    async fn transition_if_version_writes_only_on_the_version_it_was_given() -> Result<(), CoreError>
+    {
         let mem = InMemorySandboxStore::new();
         let sql = crate::SqliteSandboxStore::open_in_memory()?;
         let stores: [&dyn SandboxStore; 2] = [&mem, &sql];
@@ -2545,42 +2706,135 @@ mod tests {
                 Arc::new(InMemorySandboxStore::new()),
                 Arc::new(FixedClock::new(1)),
             );
-            let record = engine.create(test_config("sbx_cas", "alice")?).await?;
-            let entry = StoredSandbox {
-                record,
-                default_exec_timeout_ms: 1_000,
-                state_updated_at_ms: 1,
-                handle: None,
-                config: None,
+            let mut record = engine.create(test_config("sbx_cas", "alice")?).await?;
+            record.state = SandboxState::Starting;
+            record.shim_pid = None;
+            record.control_socket = None;
+            let id = record.id.clone();
+            let inserted = store
+                .insert(StoredSandbox {
+                    record,
+                    default_exec_timeout_ms: 1_000,
+                    state_updated_at_ms: 1,
+                    handle: None,
+                    config: None,
+                    version: 0,
+                })
+                .await?;
+            let v1 = inserted.version;
+            let handle = VmHandle {
+                sandbox_id: id.clone(),
+                driver: "mock".into(),
+                pid: Some(7),
+                control_socket: Some("/tmp/x.sock".into()),
             };
-            store.insert(entry.clone()).await?;
+            let running = RowPatch {
+                runtime: RuntimePatch::Set(handle.clone()),
+                ..RowPatch::default()
+            };
 
-            // Row is Running: a write expecting Starting must be refused and change nothing.
-            let mut attempted = entry.clone();
-            attempted.record.ttl_ms = 99;
+            // A stale version, a wrong expected state, or a missing row change nothing.
+            for (version, expected) in [
+                (v1 + 1, SandboxState::Starting),
+                (v1, SandboxState::Running),
+            ] {
+                assert!(
+                    store
+                        .transition_if_version(
+                            &id,
+                            version,
+                            expected,
+                            SandboxState::Failed,
+                            RowPatch::default(),
+                            2
+                        )
+                        .await?
+                        .is_none()
+                );
+            }
+            let ghost = SandboxId::new("sbx_ghost")?;
             assert!(
-                !store
-                    .update_if_state(attempted.clone(), SandboxState::Starting)
-                    .await?
-            );
-            assert_ne!(
                 store
-                    .get(&entry.record.id)
+                    .transition_if_version(
+                        &ghost,
+                        v1,
+                        SandboxState::Starting,
+                        SandboxState::Running,
+                        running.clone(),
+                        2
+                    )
                     .await?
-                    .ok_or(CoreError::SandboxNotFound(entry.record.id.clone()))?
-                    .record
-                    .ttl_ms,
-                99
+                    .is_none()
             );
-            // Expecting the real state applies it; a missing row is simply not updated.
-            assert!(
+            // An illegal transition is an error, never a silent write.
+            assert!(matches!(
                 store
-                    .update_if_state(attempted.clone(), SandboxState::Running)
-                    .await?
-            );
-            let mut ghost = entry.clone();
-            ghost.record.id = SandboxId::new("sbx_ghost")?;
-            assert!(!store.update_if_state(ghost, SandboxState::Running).await?);
+                    .transition_if_version(
+                        &id,
+                        v1,
+                        SandboxState::Starting,
+                        SandboxState::Snapshotting,
+                        RowPatch::default(),
+                        2
+                    )
+                    .await,
+                Err(CoreError::InvalidTransition { .. })
+            ));
+
+            // The right version applies the state and the patch, and hands out a new version.
+            let row = store
+                .transition_if_version(
+                    &id,
+                    v1,
+                    SandboxState::Starting,
+                    SandboxState::Running,
+                    running,
+                    3,
+                )
+                .await?
+                .ok_or(CoreError::SandboxNotFound(id.clone()))?;
+            assert_eq!(row.record.state, SandboxState::Running);
+            assert_eq!(row.handle, Some(handle));
+            assert_eq!(row.record.shim_pid, Some(7));
+            assert_eq!(row.state_updated_at_ms, 3);
+            assert!(row.version > v1);
+            assert_eq!(store.get(&id).await?.map(|r| r.version), Some(row.version));
+
+            // Lease edits and touches are not lifecycle writes: the version stays.
+            store.touch_last_active(&id, 4).await?;
+            store
+                .update_lease(
+                    &id,
+                    LeaseChange {
+                        ttl_from_now_ms: Some(10_000),
+                        ..LeaseChange::default()
+                    },
+                    4,
+                )
+                .await?;
+            assert_eq!(store.get(&id).await?.map(|r| r.version), Some(row.version));
+
+            // `update` refuses to change the state or the VM handle.
+            let mut sneaky = row.clone();
+            sneaky.record.state = SandboxState::Stopped;
+            assert!(store.update(sneaky).await.is_err());
+
+            // A state-only claim also hands out a new version, so the old one goes stale.
+            let stopping = store
+                .transition_if_state(&id, SandboxState::Running, SandboxState::Stopping, 5, false)
+                .await?
+                .ok_or(CoreError::SandboxNotFound(id.clone()))?;
+            assert!(stopping.version > row.version);
+
+            // A sandbox that reuses the id never repeats a version of the one before it.
+            store.remove(&id).await?;
+            let reused = store
+                .insert(StoredSandbox {
+                    version: 0,
+                    ..inserted.clone()
+                })
+                .await?;
+            assert!(reused.version > stopping.version);
         }
         Ok(())
     }
@@ -3069,5 +3323,448 @@ mod tests {
         assert_eq!(fallback.state, SandboxState::Running);
         assert!(disk_only_driver.restored_from(&fallback.id).await.is_none());
         Ok(())
+    }
+
+    /// Races from `specs/sandbox_lifecycle.qnt` (findings F1-F4) replayed against the engine.
+    /// The driver tracks VMs by pid, so an old VM and a new VM of one sandbox are told apart,
+    /// and it can pause inside `start` or `is_alive` until the test releases it.
+    mod lifecycle_races {
+        use std::collections::{HashSet, VecDeque};
+
+        use super::*;
+
+        #[derive(Clone, Default)]
+        struct Gate {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[derive(Default)]
+        struct RacingDriver {
+            next_pid: AtomicU64,
+            alive: Mutex<HashSet<u32>>,
+            start_gates: Mutex<VecDeque<Gate>>,
+            is_alive_gates: Mutex<VecDeque<Gate>>,
+        }
+
+        impl RacingDriver {
+            /// The next `start` call pauses (after it booted the VM) until released.
+            fn gate_next_start(&self) -> Gate {
+                let gate = Gate::default();
+                if let Ok(mut gates) = self.start_gates.lock() {
+                    gates.push_back(gate.clone());
+                }
+                gate
+            }
+
+            /// The next `is_alive` call pauses (before it looks) until released.
+            fn gate_next_is_alive(&self) -> Gate {
+                let gate = Gate::default();
+                if let Ok(mut gates) = self.is_alive_gates.lock() {
+                    gates.push_back(gate.clone());
+                }
+                gate
+            }
+
+            fn alive_count(&self) -> usize {
+                self.alive.lock().map_or(usize::MAX, |alive| alive.len())
+            }
+
+            async fn pass(gates: &Mutex<VecDeque<Gate>>) {
+                let gate = gates.lock().ok().and_then(|mut gates| gates.pop_front());
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+            }
+        }
+
+        #[async_trait]
+        impl VmDriver for RacingDriver {
+            fn name(&self) -> &'static str {
+                "racing-test"
+            }
+
+            fn capabilities(&self) -> VmCapabilities {
+                VmCapabilities {
+                    disk_snapshot: false,
+                    live_memory_snapshot: false,
+                    warm_pool: false,
+                }
+            }
+
+            async fn start(&self, config: &SandboxConfig) -> Result<VmHandle, CoreError> {
+                let pid = u32::try_from(self.next_pid.fetch_add(1, Ordering::SeqCst) + 1)
+                    .map_err(|_| CoreError::Driver("pid overflow".into()))?;
+                if let Ok(mut alive) = self.alive.lock() {
+                    alive.insert(pid);
+                }
+                Self::pass(&self.start_gates).await;
+                Ok(VmHandle {
+                    sandbox_id: config.id.clone(),
+                    driver: self.name().into(),
+                    pid: Some(pid),
+                    control_socket: None,
+                })
+            }
+
+            async fn exec(
+                &self,
+                _handle: &VmHandle,
+                _req: &ExecRequest,
+            ) -> Result<ExecOutcome, CoreError> {
+                Err(CoreError::Driver("not used".into()))
+            }
+
+            async fn exec_stream(
+                &self,
+                _handle: &VmHandle,
+                _req: &ExecRequest,
+                _on_chunk: ExecChunkSink,
+            ) -> Result<ExecResult, CoreError> {
+                Err(CoreError::Driver("not used".into()))
+            }
+
+            async fn open_pty(
+                &self,
+                _handle: &VmHandle,
+                _req: &PtyOpenRequest,
+            ) -> Result<PtySession, CoreError> {
+                Err(CoreError::Driver("not used".into()))
+            }
+
+            async fn sync_fs(&self, _handle: &VmHandle) -> Result<(), CoreError> {
+                Ok(())
+            }
+
+            async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError> {
+                if let (Some(pid), Ok(mut alive)) = (handle.pid, self.alive.lock()) {
+                    alive.remove(&pid);
+                }
+                Ok(())
+            }
+
+            async fn is_alive(&self, handle: &VmHandle) -> Result<bool, CoreError> {
+                Self::pass(&self.is_alive_gates).await;
+                Ok(handle
+                    .pid
+                    .is_some_and(|pid| self.alive.lock().is_ok_and(|alive| alive.contains(&pid))))
+            }
+        }
+
+        struct Rig {
+            driver: Arc<RacingDriver>,
+            store: Arc<InMemorySandboxStore>,
+            clock: Arc<FixedClock>,
+            engine: Arc<FleetEngine>,
+        }
+
+        fn rig() -> Rig {
+            let driver = Arc::new(RacingDriver::default());
+            let store = Arc::new(InMemorySandboxStore::new());
+            let clock = Arc::new(FixedClock::new(1_000));
+            let engine = Arc::new(FleetEngine::with_dependencies(
+                driver.clone(),
+                store.clone(),
+                clock.clone(),
+            ));
+            Rig {
+                driver,
+                store,
+                clock,
+                engine,
+            }
+        }
+
+        async fn state_of(store: &InMemorySandboxStore, id: &SandboxId) -> Option<SandboxState> {
+            store
+                .get(id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| row.record.state)
+        }
+
+        /// F1: the reconciler fails a `create` stuck in boot and `destroy` removes it; when the
+        /// boot finishes, `create` must not write `Running` over the destroyed sandbox.
+        #[tokio::test]
+        async fn create_does_not_resurrect_a_sandbox_destroyed_while_booting()
+        -> Result<(), CoreError> {
+            let rig = rig();
+            let gate = rig.driver.gate_next_start();
+            let engine = Arc::clone(&rig.engine);
+            let create =
+                tokio::spawn(async move { engine.create(test_config("sbx_f1", "alice")?).await });
+            gate.entered.notified().await;
+            let id = SandboxId::new("sbx_f1")?;
+
+            rig.clock.advance_ms(STALE_TRANSITION_MS + 1);
+            let report = rig.engine.reconcile(None).await?;
+            assert_eq!(report.marked_failed, vec![id.clone()]);
+            rig.engine.destroy(&id, None, false).await?;
+
+            gate.release.notify_one();
+            let outcome = create
+                .await
+                .map_err(|err| CoreError::Driver(err.to_string()))?;
+            assert!(matches!(
+                outcome,
+                Err(CoreError::ConcurrentModification { .. })
+            ));
+            assert_eq!(state_of(&rig.store, &id).await, None);
+            assert_eq!(rig.driver.alive_count(), 0, "the booted VM must be stopped");
+            Ok(())
+        }
+
+        /// F2: a `stop` while `create` is booting must not be undone by `create`'s final write.
+        #[tokio::test]
+        async fn stop_during_create_boot_is_not_undone() -> Result<(), CoreError> {
+            let rig = rig();
+            let gate = rig.driver.gate_next_start();
+            let engine = Arc::clone(&rig.engine);
+            let create =
+                tokio::spawn(async move { engine.create(test_config("sbx_f2", "alice")?).await });
+            gate.entered.notified().await;
+            let id = SandboxId::new("sbx_f2")?;
+
+            let stopped = rig.engine.stop(&id, None).await?;
+            assert_eq!(stopped.state, SandboxState::Stopped);
+
+            gate.release.notify_one();
+            let outcome = create
+                .await
+                .map_err(|err| CoreError::Driver(err.to_string()))?;
+            assert!(matches!(
+                outcome,
+                Err(CoreError::ConcurrentModification { .. })
+            ));
+            assert_eq!(state_of(&rig.store, &id).await, Some(SandboxState::Stopped));
+            assert_eq!(rig.driver.alive_count(), 0, "the booted VM must be stopped");
+            Ok(())
+        }
+
+        /// F3 (ABA on `Starting`): `start` #1 is booting when the sandbox is stopped and `start`
+        /// #2 claims it, so the row is `Starting` again. `start` #1 must lose on the version and
+        /// stop its VM, leaving exactly one VM.
+        #[tokio::test]
+        async fn start_finishes_only_on_its_own_claim() -> Result<(), CoreError> {
+            let rig = rig();
+            let id = rig.engine.create(test_config("sbx_f3", "alice")?).await?.id;
+            rig.engine.stop(&id, None).await?;
+
+            let first_gate = rig.driver.gate_next_start();
+            let engine = Arc::clone(&rig.engine);
+            let first_id = id.clone();
+            let first = tokio::spawn(async move { engine.start(&first_id, None).await });
+            first_gate.entered.notified().await;
+
+            rig.engine.stop(&id, None).await?;
+            let second_gate = rig.driver.gate_next_start();
+            let engine = Arc::clone(&rig.engine);
+            let second_id = id.clone();
+            let second = tokio::spawn(async move { engine.start(&second_id, None).await });
+            second_gate.entered.notified().await;
+            assert_eq!(
+                state_of(&rig.store, &id).await,
+                Some(SandboxState::Starting)
+            );
+
+            first_gate.release.notify_one();
+            let first = first
+                .await
+                .map_err(|err| CoreError::Driver(err.to_string()))?;
+            assert!(matches!(
+                first,
+                Err(CoreError::ConcurrentModification { .. })
+            ));
+
+            second_gate.release.notify_one();
+            let second = second
+                .await
+                .map_err(|err| CoreError::Driver(err.to_string()))??;
+            assert_eq!(second.state, SandboxState::Running);
+            assert_eq!(rig.driver.alive_count(), 1, "exactly one VM per sandbox");
+            Ok(())
+        }
+
+        /// F4: the reconciler reads a `Running` row, and before it acts the sandbox is stopped and
+        /// restarted on a new VM. The old handle is dead, but the healthy sandbox must stay
+        /// `Running` with its new VM.
+        #[tokio::test]
+        async fn reconciler_does_not_fail_a_sandbox_restarted_since_it_listed()
+        -> Result<(), CoreError> {
+            let rig = rig();
+            let id = rig.engine.create(test_config("sbx_f4", "alice")?).await?.id;
+
+            let gate = rig.driver.gate_next_is_alive();
+            let engine = Arc::clone(&rig.engine);
+            let reconcile = tokio::spawn(async move { engine.reconcile(None).await });
+            gate.entered.notified().await;
+
+            rig.engine.stop(&id, None).await?;
+            let restarted = rig.engine.start(&id, None).await?;
+
+            gate.release.notify_one();
+            let report = reconcile
+                .await
+                .map_err(|err| CoreError::Driver(err.to_string()))??;
+            assert!(report.marked_failed.is_empty());
+            let row = rig
+                .store
+                .get(&id)
+                .await?
+                .ok_or(CoreError::SandboxNotFound(id.clone()))?;
+            assert_eq!(row.record.state, SandboxState::Running);
+            assert_eq!(row.record.shim_pid, restarted.shim_pid);
+            assert_eq!(rig.driver.alive_count(), 1);
+            Ok(())
+        }
+    }
+
+    /// ADR 0014: VMs registered in the sandbox directory are found and stopped even when no row
+    /// records them, and no disk is deleted (or second VM booted) while one holds it.
+    mod vm_registration {
+        use super::*;
+
+        struct Rig {
+            _tmp: TempDir,
+            driver: Arc<MockVmDriver>,
+            store: Arc<InMemorySandboxStore>,
+            storage: Arc<LocalStorageDriver>,
+            clock: Arc<FixedClock>,
+            engine: FleetEngine,
+        }
+
+        fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
+            let tmp = TempDir(
+                std::env::temp_dir().join(format!("fleet-reg-eng-{}", uuid::Uuid::new_v4())),
+            );
+            let storage = Arc::new(LocalStorageDriver::open(tmp.0.join("store"))?);
+            storage.install_empty_image("ghcr.io/fleet/dev:latest")?;
+            let driver = Arc::new(MockVmDriver::new());
+            let store = Arc::new(InMemorySandboxStore::new());
+            let clock = Arc::new(FixedClock::new(1_000));
+            let engine = FleetEngine::with_storage(
+                driver.clone(),
+                store.clone(),
+                storage.clone(),
+                clock.clone(),
+            );
+            Ok(Rig {
+                _tmp: tmp,
+                driver,
+                store,
+                storage,
+                clock,
+                engine,
+            })
+        }
+
+        /// Makes the row forget its running VM, as a failed `driver.stop` (F5) or a killed engine
+        /// process (F6) leaves it. Returns the forgotten VM's handle.
+        async fn forget_vm(
+            rig: &Rig,
+            id: &SandboxId,
+            next: SandboxState,
+        ) -> Result<VmHandle, Box<dyn std::error::Error>> {
+            let row = rig.store.get(id).await?.ok_or("missing row")?;
+            let handle = row.handle.ok_or("missing handle")?;
+            rig.store
+                .transition_if_state(id, SandboxState::Running, next, rig.clock.now_ms(), true)
+                .await?
+                .ok_or("transition refused")?;
+            assert!(rig.driver.is_alive(&handle).await?, "the VM keeps running");
+            Ok(handle)
+        }
+
+        /// F5/F6: `destroy` of a row that lost track of its VM stops the VM before it deletes
+        /// the disk, and storage alone refuses to delete under it.
+        #[tokio::test]
+        async fn destroy_stops_an_unrecorded_vm_before_deleting_its_disk()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let rig = rig()?;
+            let id = rig
+                .engine
+                .create(test_config("sbx_orphan", "alice")?)
+                .await?
+                .id;
+            let handle = forget_vm(&rig, &id, SandboxState::Failed).await?;
+            let dir = PathBuf::from(rig.storage.sandbox_dir(&id));
+
+            assert!(
+                rig.storage.cleanup_sandbox(&id).await.is_err(),
+                "storage must not delete a directory a VM holds"
+            );
+            assert!(dir.exists());
+
+            rig.engine.destroy(&id, None, false).await?;
+            assert!(!rig.driver.is_alive(&handle).await?);
+            assert!(!dir.exists());
+            assert!(rig.store.get(&id).await?.is_none());
+            Ok(())
+        }
+
+        /// F3: while a VM holds the sandbox directory, a second VM cannot boot on it.
+        #[tokio::test]
+        async fn a_second_vm_cannot_boot_on_a_held_directory()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let rig = rig()?;
+            let id = rig
+                .engine
+                .create(test_config("sbx_twice", "alice")?)
+                .await?
+                .id;
+            // The row says `Stopped`, but the first VM still runs (the F2/F3 interleaving).
+            let handle = forget_vm(&rig, &id, SandboxState::Stopping).await?;
+            rig.store
+                .transition_if_state(
+                    &id,
+                    SandboxState::Stopping,
+                    SandboxState::Stopped,
+                    rig.clock.now_ms(),
+                    true,
+                )
+                .await?;
+
+            assert!(matches!(
+                rig.engine.start(&id, None).await,
+                Err(CoreError::ConcurrentModification { .. })
+            ));
+            assert!(
+                rig.driver.is_alive(&handle).await?,
+                "the first VM is untouched"
+            );
+            assert_eq!(
+                rig.store.get(&id).await?.map(|row| row.record.state),
+                Some(SandboxState::Failed)
+            );
+
+            rig.engine.destroy(&id, None, false).await?;
+            assert!(!rig.driver.is_alive(&handle).await?);
+            Ok(())
+        }
+
+        /// F6: an engine process died mid-operation, leaving a stuck row with no handle and its
+        /// VM running. The reconciler fails the row and stops the VM it finds registered.
+        #[tokio::test]
+        async fn reconciler_stops_the_registered_vm_of_a_stuck_row()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let rig = rig()?;
+            let id = rig
+                .engine
+                .create(test_config("sbx_crashed", "alice")?)
+                .await?
+                .id;
+            let handle = forget_vm(&rig, &id, SandboxState::Stopping).await?;
+
+            rig.clock.advance_ms(STALE_TRANSITION_MS + 1);
+            let report = rig.engine.reconcile(None).await?;
+            assert_eq!(report.marked_failed, vec![id.clone()]);
+            assert!(!rig.driver.is_alive(&handle).await?);
+
+            rig.engine.destroy(&id, None, false).await?;
+            assert!(!PathBuf::from(rig.storage.sandbox_dir(&id)).exists());
+            Ok(())
+        }
     }
 }

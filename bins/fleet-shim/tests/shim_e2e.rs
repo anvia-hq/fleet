@@ -96,3 +96,63 @@ async fn shim_driver_runs_full_sandbox_lifecycle_over_unix_socket()
     engine.destroy(&record.id, Some(&owner), false).await?;
     Ok(())
 }
+
+/// ADR 0014 against the real binary: the shim registers in its sandbox directory before booting,
+/// a second shim for the same directory refuses to boot, and `stop_registered` finds and stops
+/// the running one without any handle.
+#[tokio::test]
+async fn shim_registers_in_its_sandbox_directory_and_excludes_a_second_vm()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fleet_core::{CoreError, VmDriver, VmLaunchSpec};
+    use fleet_vmm::registration::{LockState, probe};
+
+    let shim_bin = PathBuf::from(env!("CARGO_BIN_EXE_fleet-shim"));
+    let run_dir = PathBuf::from(format!("/tmp/fleet-shim-reg-{}", std::process::id()));
+    let _cleanup = TempDirGuard(run_dir.clone());
+    let sandbox_dir = run_dir.join("sandbox");
+    std::fs::create_dir_all(&sandbox_dir)?;
+
+    let driver = ShimVmDriver::new(ShimDriverConfig::new(shim_bin, run_dir.join("run"), "mock"));
+    let mut config = SandboxConfig::new(
+        SandboxId::new("sbx_shim_reg")?,
+        WorkspaceId::new("ws_e2e")?,
+        OwnerId::new("test-agent")?,
+        SandboxSource::Image {
+            reference: "ghcr.io/fleet/dev:latest".into(),
+        },
+    );
+    config.launch_spec = Some(VmLaunchSpec {
+        rootfs_path: None,
+        workspace_path: None,
+        workspace_read_only: false,
+        host_proxy_addr: None,
+        ca_cert_path: None,
+        restore_memory: None,
+        persistent_disk_path: None,
+        sandbox_dir: Some(sandbox_dir.to_string_lossy().into_owned()),
+    });
+
+    let first = driver.start(&config).await?;
+    let LockState::Held(Some(registration)) = probe(&sandbox_dir)? else {
+        return Err("the running shim must hold its sandbox directory".into());
+    };
+    assert_eq!(Some(registration.pid), first.pid);
+    assert_eq!(registration.control_socket, first.control_socket);
+
+    let second = driver.start(&config).await;
+    assert!(
+        matches!(second, Err(CoreError::ConcurrentModification { .. })),
+        "{second:?}"
+    );
+    assert!(
+        driver.is_alive(&first).await?,
+        "the refused shim must not disturb the running one"
+    );
+
+    driver
+        .stop_registered(&sandbox_dir.to_string_lossy())
+        .await?;
+    assert!(!driver.is_alive(&first).await?);
+    assert_eq!(probe(&sandbox_dir)?, LockState::Free);
+    Ok(())
+}

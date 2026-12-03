@@ -14,6 +14,7 @@ use fleet_proto::{
 use sha2::{Digest, Sha256};
 
 use crate::cow::{clone_file, clone_tree};
+use crate::dir_lock::lock_sandbox_dir;
 use crate::oci::{ImageReference, OciClient};
 use crate::safe_path::ensure_ancestors_within_root;
 use crate::store::{CachedImageManifest, ContentStore};
@@ -81,6 +82,10 @@ impl StorageDriver for LocalStorageDriver {
         let source = config.source.clone();
 
         tokio::task::spawn_blocking(move || -> Result<String, CoreError> {
+            let sandbox_dir = store.sandbox_dir(&sandbox_id);
+            ensure_sandbox_dir(&sandbox_dir)?;
+            // Never rewrite a disk a registered VM still runs on (ADR 0014).
+            let _lock = lock_sandbox_dir(&sandbox_dir)?;
             let rootfs_dir = store.sandbox_rootfs_dir(&sandbox_id);
             if rootfs_dir.exists() {
                 fs::remove_dir_all(&rootfs_dir).map_err(|err| {
@@ -131,6 +136,9 @@ impl StorageDriver for LocalStorageDriver {
         let source = config.source.clone();
 
         tokio::task::spawn_blocking(move || -> Result<Option<String>, CoreError> {
+            let sandbox_dir = store.sandbox_dir(&sandbox_id);
+            ensure_sandbox_dir(&sandbox_dir)?;
+            let _lock = lock_sandbox_dir(&sandbox_dir)?;
             if let SandboxSource::Snapshot { snapshot_id } = &source {
                 let snap_ws = store.snapshot_dir(snapshot_id).join("workspace");
                 if snap_ws.is_dir() {
@@ -305,11 +313,14 @@ impl StorageDriver for LocalStorageDriver {
         snapshot_id: &SnapshotId,
     ) -> Result<Option<String>, CoreError> {
         let snap_ws = self.store.snapshot_dir(snapshot_id).join("workspace");
-        let base = self.store.sandbox_dir(sandbox_id).join("workspace_base");
+        let sandbox_dir = self.store.sandbox_dir(sandbox_id);
+        let base = sandbox_dir.join("workspace_base");
         tokio::task::spawn_blocking(move || -> Result<Option<String>, CoreError> {
             if !snap_ws.is_dir() {
                 return Ok(None);
             }
+            ensure_sandbox_dir(&sandbox_dir)?;
+            let _lock = lock_sandbox_dir(&sandbox_dir)?;
             if base.exists() {
                 fs::remove_dir_all(&base).map_err(|err| {
                     CoreError::Storage(format!(
@@ -768,19 +779,42 @@ impl StorageDriver for LocalStorageDriver {
             .into_owned()
     }
 
+    fn sandbox_dir(&self, sandbox_id: &SandboxId) -> String {
+        self.store
+            .sandbox_dir(sandbox_id)
+            .to_string_lossy()
+            .into_owned()
+    }
+
     async fn cleanup_sandbox(&self, sandbox_id: &SandboxId) -> Result<(), CoreError> {
         let dir = self.store.sandbox_dir(sandbox_id);
-        tokio::task::spawn_blocking(move || match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(CoreError::Storage(format!(
-                "failed cleaning up sandbox storage '{}': {err}",
-                dir.display()
-            ))),
+        tokio::task::spawn_blocking(move || {
+            // Deleting under the lock means no VM is running on the directory, and none can
+            // register while it is being removed (ADR 0014). The lock file goes with it.
+            let _lock = lock_sandbox_dir(&dir)?;
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(CoreError::Storage(format!(
+                    "failed cleaning up sandbox storage '{}': {err}",
+                    dir.display()
+                ))),
+            }
         })
         .await
         .map_err(|err| CoreError::Storage(format!("cleanup_sandbox task failed: {err}")))?
     }
+}
+
+/// Creates the sandbox directory (owner-only) so its lock file can be taken before anything in it
+/// is prepared.
+fn ensure_sandbox_dir(dir: &Path) -> Result<(), CoreError> {
+    fs::create_dir_all(dir).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed creating sandbox directory '{}': {err}",
+            dir.display()
+        ))
+    })
 }
 
 fn canonical_workspace_root(ws_dir: &Path) -> Result<PathBuf, CoreError> {

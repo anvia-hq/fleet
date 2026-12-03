@@ -12,7 +12,10 @@ use fleet_core::{
 use fleet_proto::{OwnerId, SandboxId, SnapshotId, WorkspaceId};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 
-use crate::store::{LeaseChange, SandboxStore, StoredSandbox, apply_lease_change, lease_editable};
+use crate::store::{
+    LeaseChange, RowPatch, SandboxStore, StoredSandbox, apply_lease_change, apply_lifecycle_write,
+    check_non_lifecycle_update, lease_editable,
+};
 
 /// Frozen v1 schema as originally shipped in Phase 2 (never mutated in place).
 const SCHEMA_V1: &str = r#"
@@ -98,6 +101,18 @@ CREATE TABLE IF NOT EXISTS events (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_owner ON events(owner_id, id);
+"#;
+
+/// Forward-only v5 migration adding the lifecycle version used for compare-and-swap writes
+/// (ADR 0013). Versions come from a single store-wide counter so a sandbox id that is destroyed
+/// and reused never sees a version an operation on the old sandbox still holds.
+const SCHEMA_V5: &str = r#"
+ALTER TABLE sandboxes ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS lifecycle_version (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO lifecycle_version (id, value) VALUES (1, 0);
 "#;
 
 /// Most recent events kept; older rows are pruned on insert so the log cannot grow without bound.
@@ -284,6 +299,17 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), CoreError> {
         .map_err(|err| CoreError::Storage(format!("failed recording schema v4: {err}")))?;
     }
 
+    if current_version < 5 {
+        tx.execute_batch(SCHEMA_V5).map_err(|err| {
+            CoreError::Storage(format!("failed applying SQLite schema v5: {err}"))
+        })?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (5, ?1)",
+            params![now_ms],
+        )
+        .map_err(|err| CoreError::Storage(format!("failed recording schema v5: {err}")))?;
+    }
+
     tx.commit()
         .map_err(|err| CoreError::Storage(format!("failed committing migration tx: {err}")))?;
 
@@ -418,6 +444,9 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
     let config_raw: Option<String> = row
         .get(19)
         .map_err(|e| CoreError::Storage(format!("column config_json: {e}")))?;
+    let version_i64: i64 = row
+        .get(20)
+        .map_err(|e| CoreError::Storage(format!("column version: {e}")))?;
 
     let id = SandboxId::new(raw_id)?;
     let workspace_id = WorkspaceId::new(raw_ws)?;
@@ -481,6 +510,7 @@ fn row_to_stored(row: &rusqlite::Row<'_>) -> Result<StoredSandbox, CoreError> {
                     .map_err(|e| CoreError::Storage(format!("corrupt config_json: {e}")))
             })
             .transpose()?,
+        version: i64_to_u64(version_i64, "version")?,
     })
 }
 
@@ -565,7 +595,7 @@ fn row_to_snapshot(row: &rusqlite::Row<'_>) -> Result<Snapshot, CoreError> {
 const SELECT_COLUMNS: &str = "id, workspace_id, owner_id, source_json, state, driver, \
     shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount, workspace_fork_path, \
     parent_snapshot, default_exec_timeout_ms, state_updated_at_ms, created_at_ms, \
-    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json";
+    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json, version";
 
 const SNAPSHOT_COLUMNS: &str = "id, workspace_id, owner_id, parent_id, disk_digest, \
     disk_size_bytes, workspace_digest, workspace_size_bytes, memory_digest, memory_size_bytes, \
@@ -596,7 +626,8 @@ fn write_sandbox_row(conn: &Connection, entry: &StoredSandbox) -> Result<usize, 
                         last_active_at_ms = ?17,
                         ttl_ms = ?18,
                         idle_timeout_ms = ?19,
-                        config_json = ?20
+                        config_json = ?20,
+                        version = ?21
                      WHERE id = ?1",
             params![
                 entry.record.id.as_str(),
@@ -623,10 +654,56 @@ fn write_sandbox_row(conn: &Connection, entry: &StoredSandbox) -> Result<usize, 
                 u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
                 u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
                 config_json,
+                u64_to_i64(entry.version, "version")?,
             ],
         )
         .map_err(|err| CoreError::Storage(format!("update sandbox failed: {err}")))?;
     Ok(changed)
+}
+
+/// Hands out the next store-wide lifecycle version; call inside the write's transaction.
+fn next_version(conn: &Connection) -> Result<u64, CoreError> {
+    conn.execute(
+        "UPDATE lifecycle_version SET value = value + 1 WHERE id = 1",
+        [],
+    )
+    .map_err(|e| CoreError::Storage(format!("advance lifecycle version failed: {e}")))?;
+    let value: i64 = conn
+        .query_row(
+            "SELECT value FROM lifecycle_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| CoreError::Storage(format!("read lifecycle version failed: {e}")))?;
+    i64_to_u64(value, "lifecycle_version")
+}
+
+/// One lifecycle write (`transition_if_state` / `transition_if_version`) in an immediate
+/// transaction, using the same rule as the in-memory store.
+fn lifecycle_write(
+    conn: &mut Connection,
+    id: &SandboxId,
+    expected_version: Option<u64>,
+    expected: SandboxState,
+    next: SandboxState,
+    patch: &RowPatch,
+    now_ms: u64,
+) -> Result<Option<StoredSandbox>, CoreError> {
+    let _ = expected.transition_to(next)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
+    let Some(mut entry) = fetch_one(&tx, id)? else {
+        return Ok(None);
+    };
+    if !apply_lifecycle_write(&mut entry, expected_version, expected, next, patch, now_ms)? {
+        return Ok(None);
+    }
+    entry.version = next_version(&tx)?;
+    write_sandbox_row(&tx, &entry)?;
+    tx.commit()
+        .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
+    Ok(Some(entry))
 }
 
 fn fetch_one(conn: &Connection, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
@@ -665,19 +742,23 @@ fn fetch_one_snapshot(conn: &Connection, id: &SnapshotId) -> Result<Option<Snaps
 
 #[async_trait]
 impl SandboxStore for SqliteSandboxStore {
-    async fn insert(&self, entry: StoredSandbox) -> Result<(), CoreError> {
+    async fn insert(&self, mut entry: StoredSandbox) -> Result<StoredSandbox, CoreError> {
         self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
+            entry.version = next_version(&tx)?;
             let source_json = serde_json::to_string(&entry.record.source)
                 .map_err(|e| CoreError::Storage(format!("serialize source failed: {e}")))?;
             let config_json = config_to_json(entry.config.as_ref())?;
-            let res = conn.execute(
+            let res = tx.execute(
                 "INSERT INTO sandboxes (
                     id, workspace_id, owner_id, source_json, state, driver,
                     shim_pid, control_socket, rootfs_path, workspace_path, workspace_mount,
                     workspace_fork_path, parent_snapshot,
                     default_exec_timeout_ms, state_updated_at_ms, created_at_ms,
-                    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                    last_active_at_ms, ttl_ms, idle_timeout_ms, config_json, version
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     entry.record.id.as_str(),
                     entry.record.workspace_id.as_str(),
@@ -699,10 +780,15 @@ impl SandboxStore for SqliteSandboxStore {
                     u64_to_i64(entry.record.ttl_ms, "ttl_ms")?,
                     u64_to_i64(entry.record.idle_timeout_ms.unwrap_or(0), "idle_timeout_ms")?,
                     config_json,
+                    u64_to_i64(entry.version, "version")?,
                 ],
             );
             match res {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    tx.commit()
+                        .map_err(|e| CoreError::Storage(format!("commit insert failed: {e}")))?;
+                    Ok(entry)
+                }
                 Err(rusqlite::Error::SqliteFailure(err, _))
                     if err.code == ErrorCode::ConstraintViolation =>
                 {
@@ -719,33 +805,20 @@ impl SandboxStore for SqliteSandboxStore {
         self.with_conn(move |conn| fetch_one(conn, &id)).await
     }
 
-    async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError> {
-        self.with_conn(move |conn| {
-            if write_sandbox_row(conn, &entry)? == 0 {
-                return Err(CoreError::SandboxNotFound(entry.record.id));
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn update_if_state(
-        &self,
-        entry: StoredSandbox,
-        expected: SandboxState,
-    ) -> Result<bool, CoreError> {
+    async fn update(&self, mut entry: StoredSandbox) -> Result<(), CoreError> {
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
-            let current = fetch_one(&tx, &entry.record.id)?;
-            if current.is_none_or(|row| row.record.state != expected) {
-                return Ok(false);
-            }
-            let changed = write_sandbox_row(&tx, &entry)? > 0;
+            let Some(current) = fetch_one(&tx, &entry.record.id)? else {
+                return Err(CoreError::SandboxNotFound(entry.record.id));
+            };
+            check_non_lifecycle_update(&current, &entry)?;
+            entry.version = current.version;
+            write_sandbox_row(&tx, &entry)?;
             tx.commit()
                 .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
-            Ok(changed)
+            Ok(())
         })
         .await
     }
@@ -818,42 +891,36 @@ impl SandboxStore for SqliteSandboxStore {
         now_ms: u64,
         clear_runtime: bool,
     ) -> Result<Option<StoredSandbox>, CoreError> {
-        let _ = expected.transition_to(next)?;
+        let id = id.clone();
+        let patch = if clear_runtime {
+            RowPatch::clear_runtime()
+        } else {
+            RowPatch::default()
+        };
+        self.with_conn(move |conn| lifecycle_write(conn, &id, None, expected, next, &patch, now_ms))
+            .await
+    }
+
+    async fn transition_if_version(
+        &self,
+        id: &SandboxId,
+        expected_version: u64,
+        expected: SandboxState,
+        next: SandboxState,
+        patch: RowPatch,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError> {
         let id = id.clone();
         self.with_conn(move |conn| {
-            let now_i64 = u64_to_i64(now_ms, "state_updated_at_ms")?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| CoreError::Storage(format!("begin immediate tx failed: {e}")))?;
-            let sql = if clear_runtime {
-                "UPDATE sandboxes
-                 SET state = ?1, state_updated_at_ms = ?2, shim_pid = NULL, control_socket = NULL
-                 WHERE id = ?3 AND state = ?4"
-            } else {
-                "UPDATE sandboxes
-                 SET state = ?1, state_updated_at_ms = ?2
-                 WHERE id = ?3 AND state = ?4"
-            };
-            let changed = tx
-                .execute(
-                    sql,
-                    params![
-                        state_to_str(next),
-                        now_i64,
-                        id.as_str(),
-                        state_to_str(expected)
-                    ],
-                )
-                .map_err(|e| CoreError::Storage(format!("conditional transition failed: {e}")))?;
-
-            let updated = if changed > 0 {
-                fetch_one(&tx, &id)?
-            } else {
-                None
-            };
-            tx.commit()
-                .map_err(|e| CoreError::Storage(format!("commit tx failed: {e}")))?;
-            Ok(updated)
+            lifecycle_write(
+                conn,
+                &id,
+                Some(expected_version),
+                expected,
+                next,
+                &patch,
+                now_ms,
+            )
         })
         .await
     }
@@ -1216,6 +1283,7 @@ mod tests {
                 control_socket: Some("/tmp/fleet-test/s.sock".into()),
             }),
             config: None,
+            version: 0,
         })
     }
 
@@ -1304,7 +1372,9 @@ mod tests {
             drop(store);
             let conn = Connection::open(&db_path)?;
             conn.execute_batch(
-                "DROP TABLE events; DELETE FROM schema_migrations WHERE version = 4;",
+                "DROP TABLE events; DROP TABLE lifecycle_version;
+                 ALTER TABLE sandboxes DROP COLUMN version;
+                 DELETE FROM schema_migrations WHERE version >= 4;",
             )?;
         }
         let store = SqliteSandboxStore::open(&db_path)?;

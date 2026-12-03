@@ -16,6 +16,117 @@ pub struct StoredSandbox {
     pub handle: Option<VmHandle>,
     /// Non-secret settings kept so a stopped sandbox can be started again.
     pub config: Option<StoredRuntimeConfig>,
+    /// Lifecycle version (ADR 0013), assigned by the store from a store-wide counter on every
+    /// lifecycle write, so it is never repeated, not even by a later sandbox reusing this id.
+    /// Lease edits and activity touches do not change it. Ignored on `insert` and `update`.
+    pub version: u64,
+}
+
+/// What happens to a row's VM handle in a lifecycle write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RuntimePatch {
+    #[default]
+    Keep,
+    Clear,
+    /// Records a booted VM: sets `handle`, `driver`, `shim_pid` and `control_socket`.
+    Set(VmHandle),
+}
+
+/// Host paths of a sandbox's prepared storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoragePaths {
+    pub rootfs_path: Option<String>,
+    pub workspace_path: Option<String>,
+    pub workspace_fork_path: Option<String>,
+}
+
+/// Non-state fields that a lifecycle write changes together with the state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowPatch {
+    pub runtime: RuntimePatch,
+    pub storage: Option<StoragePaths>,
+    pub last_active_at_ms: Option<u64>,
+    pub ttl_ms: Option<u64>,
+}
+
+impl RowPatch {
+    #[must_use]
+    pub fn clear_runtime() -> Self {
+        Self {
+            runtime: RuntimePatch::Clear,
+            ..Self::default()
+        }
+    }
+}
+
+/// The lifecycle-write rule shared by every store: the row must be in `expected`, the version
+/// must match when one is given, and `expected -> next` must be a legal transition. On success
+/// the state, patch and timestamp are applied to `entry`; the caller then assigns its new version.
+pub fn apply_lifecycle_write(
+    entry: &mut StoredSandbox,
+    expected_version: Option<u64>,
+    expected: SandboxState,
+    next: SandboxState,
+    patch: &RowPatch,
+    now_ms: u64,
+) -> Result<bool, CoreError> {
+    if entry.record.state != expected || expected_version.is_some_and(|v| v != entry.version) {
+        return Ok(false);
+    }
+    entry.record.state = expected.transition_to(next)?;
+    entry.state_updated_at_ms = now_ms;
+    match &patch.runtime {
+        RuntimePatch::Keep => {}
+        RuntimePatch::Clear => {
+            entry.record.shim_pid = None;
+            entry.record.control_socket = None;
+            entry.handle = None;
+        }
+        RuntimePatch::Set(handle) => {
+            entry.record.driver.clone_from(&handle.driver);
+            entry.record.shim_pid = handle.pid;
+            entry
+                .record
+                .control_socket
+                .clone_from(&handle.control_socket);
+            entry.handle = Some(handle.clone());
+        }
+    }
+    if let Some(paths) = &patch.storage {
+        entry.record.rootfs_path.clone_from(&paths.rootfs_path);
+        entry
+            .record
+            .workspace_path
+            .clone_from(&paths.workspace_path);
+        entry
+            .record
+            .workspace_fork_path
+            .clone_from(&paths.workspace_fork_path);
+    }
+    if let Some(at) = patch.last_active_at_ms {
+        entry.record.last_active_at_ms = at;
+    }
+    if let Some(ttl) = patch.ttl_ms {
+        entry.record.ttl_ms = ttl;
+    }
+    Ok(true)
+}
+
+/// `update` may change anything except the lifecycle: the state and the VM handle.
+pub fn check_non_lifecycle_update(
+    current: &StoredSandbox,
+    entry: &StoredSandbox,
+) -> Result<(), CoreError> {
+    if current.record.state != entry.record.state
+        || current.record.shim_pid != entry.record.shim_pid
+        || current.record.control_socket != entry.record.control_socket
+    {
+        return Err(CoreError::Storage(format!(
+            "update of sandbox '{}' must not change its state or VM handle; use a lifecycle transition",
+            entry.record.id
+        )));
+    }
+    Ok(())
 }
 
 /// Lease changes applied atomically by `SandboxStore::update_lease`.
@@ -33,19 +144,14 @@ pub struct LeaseChange {
 /// Supports both `InMemorySandboxStore` (unit tests) and `SqliteSandboxStore` (WAL mode, ADR 0005).
 #[async_trait]
 pub trait SandboxStore: Send + Sync {
-    async fn insert(&self, entry: StoredSandbox) -> Result<(), CoreError>;
+    /// Inserts a new row and returns it as stored, with its first lifecycle version.
+    async fn insert(&self, entry: StoredSandbox) -> Result<StoredSandbox, CoreError>;
 
     async fn get(&self, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError>;
 
+    /// Overwrites non-lifecycle fields. Refuses to change the state or the VM handle, which
+    /// only `transition_if_state` and `transition_if_version` may change (ADR 0013).
     async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError>;
-
-    /// Replaces the stored row only if its state is still `expected`; returns whether it did.
-    /// Used to finish `start` without overwriting a concurrent stop, destroy, or reaper transition.
-    async fn update_if_state(
-        &self,
-        entry: StoredSandbox,
-        expected: SandboxState,
-    ) -> Result<bool, CoreError>;
 
     /// Updates `last_active_at_ms` strictly if the sandbox is currently `Running`.
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError>;
@@ -59,7 +165,10 @@ pub trait SandboxStore: Send + Sync {
         now_ms: u64,
     ) -> Result<Option<StoredSandbox>, CoreError>;
 
-    /// Atomically transitions the sandbox from `expected` to `next`, recording `state_updated_at_ms`.
+    /// Atomically transitions the sandbox from `expected` to `next`, recording `state_updated_at_ms`
+    /// and a new version. Only for claiming a sandbox at the start of an operation, where the
+    /// read and the write are this one call; an operation that finishes work it began earlier
+    /// uses `transition_if_version`.
     async fn transition_if_state(
         &self,
         id: &SandboxId,
@@ -67,6 +176,19 @@ pub trait SandboxStore: Send + Sync {
         next: SandboxState,
         now_ms: u64,
         clear_runtime: bool,
+    ) -> Result<Option<StoredSandbox>, CoreError>;
+
+    /// Versioned compare-and-swap (ADR 0013): applies `expected -> next` and `patch` only if the
+    /// row exists, is in `expected`, and still has `expected_version`. Returns the new row, or
+    /// `None` when another operation changed or removed it. An illegal transition is an error.
+    async fn transition_if_version(
+        &self,
+        id: &SandboxId,
+        expected_version: u64,
+        expected: SandboxState,
+        next: SandboxState,
+        patch: RowPatch,
+        now_ms: u64,
     ) -> Result<Option<StoredSandbox>, CoreError>;
 
     async fn list(&self, owner: Option<&OwnerId>) -> Result<Vec<StoredSandbox>, CoreError>;
@@ -101,6 +223,8 @@ pub fn apply_lease_change(record: &mut SandboxRecord, change: LeaseChange, now_m
 #[derive(Debug, Default)]
 pub struct InMemorySandboxStore {
     entries: RwLock<HashMap<SandboxId, StoredSandbox>>,
+    /// Last lifecycle version handed out; only advanced while `entries` is write-locked.
+    last_version: std::sync::atomic::AtomicU64,
     snapshots: RwLock<HashMap<SnapshotId, Snapshot>>,
     events: RwLock<std::collections::VecDeque<SandboxEvent>>,
 }
@@ -110,17 +234,54 @@ impl InMemorySandboxStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn next_version(&self) -> u64 {
+        self.last_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    async fn lifecycle_write(
+        &self,
+        id: &SandboxId,
+        expected_version: Option<u64>,
+        expected: SandboxState,
+        next: SandboxState,
+        patch: &RowPatch,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError> {
+        let _ = expected.transition_to(next)?;
+        let mut guard = self.entries.write().await;
+        let Some(entry) = guard.get_mut(id) else {
+            return Ok(None);
+        };
+        let mut candidate = entry.clone();
+        if !apply_lifecycle_write(
+            &mut candidate,
+            expected_version,
+            expected,
+            next,
+            patch,
+            now_ms,
+        )? {
+            return Ok(None);
+        }
+        candidate.version = self.next_version();
+        *entry = candidate.clone();
+        Ok(Some(candidate))
+    }
 }
 
 #[async_trait]
 impl SandboxStore for InMemorySandboxStore {
-    async fn insert(&self, entry: StoredSandbox) -> Result<(), CoreError> {
+    async fn insert(&self, mut entry: StoredSandbox) -> Result<StoredSandbox, CoreError> {
         let mut guard = self.entries.write().await;
         if guard.contains_key(&entry.record.id) {
             return Err(CoreError::SandboxAlreadyExists(entry.record.id));
         }
-        guard.insert(entry.record.id.clone(), entry);
-        Ok(())
+        entry.version = self.next_version();
+        guard.insert(entry.record.id.clone(), entry.clone());
+        Ok(entry)
     }
 
     async fn get(&self, id: &SandboxId) -> Result<Option<StoredSandbox>, CoreError> {
@@ -128,28 +289,16 @@ impl SandboxStore for InMemorySandboxStore {
         Ok(guard.get(id).cloned())
     }
 
-    async fn update(&self, entry: StoredSandbox) -> Result<(), CoreError> {
+    async fn update(&self, mut entry: StoredSandbox) -> Result<(), CoreError> {
         let mut guard = self.entries.write().await;
-        if !guard.contains_key(&entry.record.id) {
+        let Some(current) = guard.get(&entry.record.id) else {
             return Err(CoreError::SandboxNotFound(entry.record.id));
-        }
+        };
+        check_non_lifecycle_update(current, &entry)?;
+        entry.version = current.version;
+        entry.handle.clone_from(&current.handle);
         guard.insert(entry.record.id.clone(), entry);
         Ok(())
-    }
-
-    async fn update_if_state(
-        &self,
-        entry: StoredSandbox,
-        expected: SandboxState,
-    ) -> Result<bool, CoreError> {
-        let mut guard = self.entries.write().await;
-        match guard.get(&entry.record.id) {
-            Some(current) if current.record.state == expected => {
-                guard.insert(entry.record.id.clone(), entry);
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
     }
 
     async fn touch_last_active(&self, id: &SandboxId, now_ms: u64) -> Result<bool, CoreError> {
@@ -192,21 +341,26 @@ impl SandboxStore for InMemorySandboxStore {
         now_ms: u64,
         clear_runtime: bool,
     ) -> Result<Option<StoredSandbox>, CoreError> {
-        let mut guard = self.entries.write().await;
-        let Some(entry) = guard.get_mut(id) else {
-            return Ok(None);
+        let patch = if clear_runtime {
+            RowPatch::clear_runtime()
+        } else {
+            RowPatch::default()
         };
-        if entry.record.state != expected {
-            return Ok(None);
-        }
-        entry.record.state = entry.record.state.transition_to(next)?;
-        entry.state_updated_at_ms = now_ms;
-        if clear_runtime {
-            entry.record.shim_pid = None;
-            entry.record.control_socket = None;
-            entry.handle = None;
-        }
-        Ok(Some(entry.clone()))
+        self.lifecycle_write(id, None, expected, next, &patch, now_ms)
+            .await
+    }
+
+    async fn transition_if_version(
+        &self,
+        id: &SandboxId,
+        expected_version: u64,
+        expected: SandboxState,
+        next: SandboxState,
+        patch: RowPatch,
+        now_ms: u64,
+    ) -> Result<Option<StoredSandbox>, CoreError> {
+        self.lifecycle_write(id, Some(expected_version), expected, next, &patch, now_ms)
+            .await
     }
 
     async fn list(&self, owner: Option<&OwnerId>) -> Result<Vec<StoredSandbox>, CoreError> {

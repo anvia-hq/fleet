@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 use tracing::debug;
 
+use crate::registration::{LockState, SHIM_EXIT_SANDBOX_LOCKED, ShimRegistration, probe};
+
 const SHIM_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const LIBKRUN_SHIM_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SHIM_STOP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -779,15 +781,23 @@ impl VmDriver for ShimVmDriver {
     async fn start(&self, config: &SandboxConfig) -> Result<VmHandle, CoreError> {
         ensure_private_run_dir(&self.config.run_dir).await?;
         let socket_path = self.socket_path(&config.id)?;
+        let sandbox_dir = config
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec.sandbox_dir.clone());
 
-        match tokio::fs::remove_file(&socket_path).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(CoreError::Driver(format!(
-                    "failed to remove stale shim socket '{}': {err}",
-                    socket_path.display()
-                )));
+        // With a sandbox directory the shim removes a stale socket itself, after it has taken
+        // the directory's lock: the socket may belong to a VM that is still running (ADR 0014).
+        if sandbox_dir.is_none() {
+            match tokio::fs::remove_file(&socket_path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(CoreError::Driver(format!(
+                        "failed to remove stale shim socket '{}': {err}",
+                        socket_path.display()
+                    )));
+                }
             }
         }
 
@@ -829,6 +839,9 @@ impl VmDriver for ShimVmDriver {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if let Some(dir) = &sandbox_dir {
+            cmd.arg("--sandbox-dir").arg(dir);
+        }
 
         // Isolate `fleet-shim` in its own process group so timeout/error teardown terminates
         // both the supervisor and any `--enter-krun` child without orphaning VMs.
@@ -1008,6 +1021,11 @@ impl VmDriver for ShimVmDriver {
             if let Some(status) = child.try_wait().map_err(|err| {
                 CoreError::Driver(format!("failed checking shim exit status: {err}"))
             })? {
+                if status.code() == Some(SHIM_EXIT_SANDBOX_LOCKED) {
+                    return Err(CoreError::ConcurrentModification {
+                        sandbox_id: config.id.clone(),
+                    });
+                }
                 sleep(Duration::from_millis(20)).await;
                 let stderr_msg = format_drained_stderr(&stderr_buf);
                 return Err(CoreError::Driver(format!(
@@ -1024,6 +1042,20 @@ impl VmDriver for ShimVmDriver {
                         pid: Some(expected_pid),
                         control_socket: Some(socket_path.to_string_lossy().into_owned()),
                     });
+                }
+                if sandbox_dir.is_some() {
+                    // The socket still belongs to the VM that holds the sandbox directory. Ours
+                    // either exits with `SHIM_EXIT_SANDBOX_LOCKED` or, once that VM is gone and
+                    // it holds the lock, replaces the socket: keep waiting for one of the two.
+                    if Instant::now() >= deadline {
+                        terminate_shim_tree(&mut child).await;
+                        return Err(CoreError::ConcurrentModification {
+                            sandbox_id: config.id.clone(),
+                        });
+                    }
+                    sleep(next_shim_poll_delay(attempt)).await;
+                    attempt = attempt.saturating_add(1);
+                    continue;
                 }
                 terminate_shim_tree(&mut child).await;
                 return Err(CoreError::Driver(format!(
@@ -1114,6 +1146,72 @@ impl VmDriver for ShimVmDriver {
             Err(_) => Ok(false),
         }
     }
+
+    async fn stop_registered(&self, sandbox_dir: &str) -> Result<(), CoreError> {
+        let dir = PathBuf::from(sandbox_dir);
+        let started = Instant::now();
+        let mut asked = false;
+        let mut terminated = false;
+        let mut killed = false;
+        loop {
+            let probe_dir = dir.clone();
+            let state = tokio::task::spawn_blocking(move || probe(&probe_dir))
+                .await
+                .map_err(|err| CoreError::Driver(format!("probe task failed: {err}")))?
+                .map_err(|err| {
+                    CoreError::Driver(format!(
+                        "failed probing sandbox lock in '{}': {err}",
+                        dir.display()
+                    ))
+                })?;
+            let LockState::Held(registration) = state else {
+                return Ok(());
+            };
+            let elapsed = started.elapsed();
+            if elapsed >= REGISTERED_STOP_TIMEOUT {
+                return Err(CoreError::Driver(format!(
+                    "VM registered in '{}' did not stop within {}s",
+                    dir.display(),
+                    REGISTERED_STOP_TIMEOUT.as_secs()
+                )));
+            }
+            // `None` while the shim is still writing its record: look again shortly.
+            if let Some(registration) = registration {
+                if !asked {
+                    asked = true;
+                    if let Some(socket) = &registration.control_socket {
+                        let _ = ShimClient::new(socket).stop().await;
+                    }
+                } else if !terminated && elapsed >= REGISTERED_TERM_AFTER {
+                    terminated = true;
+                    signal_registered_group(&registration, 15); // SIGTERM
+                } else if !killed && elapsed >= REGISTERED_KILL_AFTER {
+                    killed = true;
+                    signal_registered_group(&registration, 9); // SIGKILL
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// How long `stop_registered` asks, then signals, a registered VM before giving up.
+const REGISTERED_TERM_AFTER: Duration = Duration::from_secs(5);
+const REGISTERED_KILL_AFTER: Duration = Duration::from_secs(8);
+const REGISTERED_STOP_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Signals a registered shim's process group, which includes its VM child. The pid is valid: it
+/// was read while the lock was held, and a process group's id is not reused while any member,
+/// and so the lock's holder, is alive.
+fn signal_registered_group(registration: &ShimRegistration, sig: i32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(registration.pid) {
+        if pgid > 1 {
+            unix_kill_process_group(pgid, sig);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (registration, sig);
 }
 
 fn client_from_handle(handle: &VmHandle) -> Result<ShimClient, CoreError> {

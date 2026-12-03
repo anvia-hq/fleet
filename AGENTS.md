@@ -33,6 +33,8 @@ Always consult the relevant docs before making changes:
   - [0010: Restartable sandboxes, lease updates, independent snapshots, and fail-closed images](./docs/decision/0010-sandbox-provider-lifecycle-primitives.md)
   - [0011: `fleet top` read-only terminal monitor](./docs/decision/0011-fleet-top-read-only-tui-monitor.md)
   - [0012: Append-only activity event log](./docs/decision/0012-activity-event-log.md)
+  - [0013: Versioned compare-and-swap for sandbox row writes](./docs/decision/0013-versioned-compare-and-swap-for-sandbox-rows.md)
+  - [0014: Shim self-registration and exclusive lock in the sandbox directory](./docs/decision/0014-shim-self-registration-and-sandbox-directory-lock.md)
 - **Engineering Rules — [`docs/rules/`](./docs/rules/README.md)**
   - [Architecture boundaries & crate DAG](./docs/rules/architecture-boundaries.md)
   - [Rust 2024, error handling, testing & Nix standards](./docs/rules/rust-and-quality.md)

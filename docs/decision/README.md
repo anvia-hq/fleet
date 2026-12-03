@@ -20,6 +20,8 @@ Before making an architectural, storage, protocol, security, or tooling change, 
 | [0010](./0010-sandbox-provider-lifecycle-primitives.md) | Restartable sandboxes, lease updates, independent snapshots, and fail-closed images | Accepted | 2026-11-29 |
 | [0011](./0011-fleet-top-read-only-tui-monitor.md) | `fleet top` read-only terminal monitor | Accepted | 2026-11-29 |
 | [0012](./0012-activity-event-log.md) | Append-only activity event log | Accepted | 2026-11-29 |
+| [0013](./0013-versioned-compare-and-swap-for-sandbox-rows.md) | Versioned compare-and-swap for sandbox row writes | Accepted | 2026-12-03 |
+| [0014](./0014-shim-self-registration-and-sandbox-directory-lock.md) | Shim self-registration and exclusive lock in the sandbox directory | Accepted | 2026-12-03 |
 
 ## Lifecycle Rules
 
