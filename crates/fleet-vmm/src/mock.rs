@@ -14,6 +14,8 @@ use fleet_proto::{
 };
 use tokio::sync::{RwLock, mpsc};
 
+use crate::registration::{RegisterError, ShimRegistration, register};
+
 pub type MockExecHandler =
     Arc<dyn Fn(&SandboxConfig, &ExecRequest) -> Result<ExecOutcome, CoreError> + Send + Sync>;
 
@@ -22,6 +24,22 @@ struct MockInstance {
     alive: bool,
     sync_count: u32,
     restored_from: Option<MemoryRestoreSpec>,
+    /// The sandbox-directory lock a real shim would hold while this VM runs (ADR 0014).
+    registration: Option<std::fs::File>,
+}
+
+impl MockInstance {
+    fn halt(&mut self) {
+        self.alive = false;
+        self.registration = None;
+    }
+
+    fn sandbox_dir(&self) -> Option<&str> {
+        self.config
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec.sandbox_dir.as_deref())
+    }
 }
 
 /// Deterministic in-memory `VmDriver` for unit, engine, and CI tests without KVM/HVF.
@@ -75,7 +93,8 @@ impl MockVmDriver {
     pub async fn simulate_crash(&self, sandbox_id: &SandboxId) -> bool {
         let mut guard = self.instances.write().await;
         if let Some(instance) = guard.get_mut(sandbox_id) {
-            instance.alive = false;
+            // A crashed shim's process exits, so the kernel releases its directory lock.
+            instance.halt();
             true
         } else {
             false
@@ -179,6 +198,31 @@ impl VmDriver for MockVmDriver {
             .and_then(|spec| spec.restore_memory.clone());
 
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        // Like a real shim, register in the sandbox directory before booting, and refuse to boot
+        // while another VM holds it.
+        let registration = match config
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec.sandbox_dir.as_deref())
+        {
+            Some(dir) => {
+                let record = ShimRegistration {
+                    pid,
+                    control_socket: None,
+                    started_at_ms: 0,
+                };
+                match register(std::path::Path::new(dir), &record) {
+                    Ok(file) => Some(file),
+                    Err(RegisterError::Held) => {
+                        return Err(CoreError::ConcurrentModification {
+                            sandbox_id: config.id.clone(),
+                        });
+                    }
+                    Err(err) => return Err(CoreError::Driver(err.to_string())),
+                }
+            }
+            None => None,
+        };
         let mut guard = self.instances.write().await;
         guard.insert(
             config.id.clone(),
@@ -187,6 +231,7 @@ impl VmDriver for MockVmDriver {
                 alive: true,
                 sync_count: 0,
                 restored_from,
+                registration,
             },
         );
 
@@ -341,7 +386,7 @@ impl VmDriver for MockVmDriver {
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError> {
         let mut guard = self.instances.write().await;
         if let Some(instance) = guard.get_mut(&handle.sandbox_id) {
-            instance.alive = false;
+            instance.halt();
         }
         Ok(())
     }
@@ -349,6 +394,16 @@ impl VmDriver for MockVmDriver {
     async fn is_alive(&self, handle: &VmHandle) -> Result<bool, CoreError> {
         let guard = self.instances.read().await;
         Ok(guard.get(&handle.sandbox_id).is_some_and(|i| i.alive))
+    }
+
+    async fn stop_registered(&self, sandbox_dir: &str) -> Result<(), CoreError> {
+        let mut guard = self.instances.write().await;
+        for instance in guard.values_mut() {
+            if instance.alive && instance.sandbox_dir() == Some(sandbox_dir) {
+                instance.halt();
+            }
+        }
+        Ok(())
     }
 }
 

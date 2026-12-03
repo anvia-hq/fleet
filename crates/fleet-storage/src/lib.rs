@@ -1,4 +1,5 @@
 pub mod cow;
+pub mod dir_lock;
 pub mod driver;
 pub mod oci;
 pub mod safe_path;

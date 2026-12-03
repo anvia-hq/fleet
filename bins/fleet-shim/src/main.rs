@@ -18,6 +18,9 @@ use fleet_proto::{
     ShimResponse, WorkspaceId,
 };
 use fleet_vmm::MockVmDriver;
+use fleet_vmm::registration::{
+    RegisterError, SHIM_EXIT_SANDBOX_LOCKED, ShimRegistration, make_inheritable, register,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
@@ -148,6 +151,12 @@ struct Args {
     #[arg(long)]
     guest_env_stdin: bool,
 
+    /// The sandbox's storage directory. The shim registers in it under an exclusive lock before
+    /// booting and holds it for its whole life; it exits with status 75 without booting if
+    /// another VM holds it (ADR 0014).
+    #[arg(long)]
+    sandbox_dir: Option<PathBuf>,
+
     /// Internal mode: immediately invoke `krun_start_enter` without starting a Tokio runtime.
     #[arg(long, hide = true)]
     enter_krun: bool,
@@ -196,6 +205,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return run_libkrun_child(&args, guest_env);
     }
 
+    // Held (by name, not `_`) until the process exits, so the lock lives exactly as long as the VM.
+    let _registration = match &args.sandbox_dir {
+        Some(dir) => Some(register_in_sandbox_dir(dir, &args.socket)?),
+        None => None,
+    };
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -204,6 +219,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DriverKind::Mock => runtime.block_on(run_mock_shim(args, guest_env)),
         DriverKind::Libkrun => runtime.block_on(run_libkrun_shim(args, guest_env)),
         DriverKind::Firecracker => runtime.block_on(run_firecracker_shim(args, guest_env)),
+    }
+}
+
+/// Registers this shim in its sandbox directory before anything boots (ADR 0014). Exits with
+/// `SHIM_EXIT_SANDBOX_LOCKED` when another VM holds the directory, so `ShimVmDriver` can tell a
+/// lost race from a failure.
+fn register_in_sandbox_dir(
+    dir: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let registration = ShimRegistration {
+        pid: std::process::id(),
+        control_socket: Some(socket.to_string_lossy().into_owned()),
+        started_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    };
+    match register(dir, &registration) {
+        Ok(file) => {
+            // The VM child (`--enter-krun`, firecracker) inherits the lock, so it stays held
+            // while the VM runs even if this process is killed on its own.
+            make_inheritable(&file)?;
+            Ok(file)
+        }
+        Err(RegisterError::Held) => {
+            eprintln!(
+                "fleet-shim: sandbox directory '{}' is held by another running VM",
+                dir.display()
+            );
+            std::process::exit(SHIM_EXIT_SANDBOX_LOCKED);
+        }
+        Err(err) => Err(err.into()),
     }
 }
 

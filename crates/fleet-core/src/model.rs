@@ -72,7 +72,16 @@ pub struct VmLaunchSpec {
     /// it when present and seeds it from the base image otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_disk_path: Option<String>,
+    /// The sandbox's storage directory. A shim registers in it under an exclusive lock
+    /// ([`SHIM_LOCK_FILE`]) before booting, and refuses to boot while another VM holds it (ADR 0014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_dir: Option<String>,
 }
+
+/// File inside a sandbox's storage directory that its shim holds an exclusive `flock` on for its
+/// whole life and records its pid and control socket in (ADR 0014). A held lock means a live VM:
+/// no second VM may boot on the directory, and the directory may not be deleted.
+pub const SHIM_LOCK_FILE: &str = "shim.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxConfig {

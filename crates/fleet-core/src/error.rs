@@ -56,6 +56,10 @@ pub enum CoreError {
         expected: &'static str,
     },
 
+    /// Another operation changed the sandbox after this one last read or wrote it (ADR 0013).
+    #[error("sandbox '{sandbox_id}' was changed by another operation; retry")]
+    ConcurrentModification { sandbox_id: SandboxId },
+
     #[error("storage error: {0}")]
     Storage(String),
 

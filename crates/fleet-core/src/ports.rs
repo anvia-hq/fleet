@@ -99,6 +99,13 @@ pub trait VmDriver: Send + Sync {
     async fn stop(&self, handle: &VmHandle) -> Result<(), CoreError>;
 
     async fn is_alive(&self, handle: &VmHandle) -> Result<bool, CoreError>;
+
+    /// Stops every VM registered in `sandbox_dir` (ADR 0014), whether or not any row records it,
+    /// and returns once none is. Called before a sandbox's storage is deleted and after the
+    /// reconciler fails a sandbox. Drivers whose VMs never register have nothing to do.
+    async fn stop_registered(&self, _sandbox_dir: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Pluggable storage, OCI image cache, workspace file sync, and copy-on-write snapshot port.
@@ -189,6 +196,10 @@ pub trait StorageDriver: Send + Sync {
     /// `cleanup_sandbox`). A restored Tier 3 disk wins over a fresh image. The file may not exist
     /// yet: the VMM seeds it from its base image on first boot.
     fn persistent_disk_path(&self, sandbox_id: &SandboxId) -> String;
+
+    /// The sandbox's storage directory, where its shim registers (ADR 0014).
+    /// `cleanup_sandbox` refuses to delete it while a registered VM holds its lock.
+    fn sandbox_dir(&self, sandbox_id: &SandboxId) -> String;
 }
 
 /// Persistence port for immutable snapshot metadata and parent-child lineage.

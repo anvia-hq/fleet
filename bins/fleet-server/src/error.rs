@@ -102,6 +102,11 @@ impl From<CoreError> for ApiError {
             CoreError::InvalidTransition { .. } | CoreError::UnexpectedState { .. } => {
                 (StatusCode::CONFLICT, "invalid_state", err.to_string())
             }
+            CoreError::ConcurrentModification { .. } => (
+                StatusCode::CONFLICT,
+                "concurrent_modification",
+                err.to_string(),
+            ),
             CoreError::ImageNotFound(reference) => (
                 StatusCode::NOT_FOUND,
                 "image_not_found",
