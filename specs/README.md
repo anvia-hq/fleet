@@ -7,7 +7,7 @@ crashes and killed engine processes.
 
 | Spec | Models | Status |
 |---|---|---|
-| [`sandbox_lifecycle.qnt`](./sandbox_lifecycle.qnt) | `FleetEngine` create / start / stop / snapshot / destroy / reconcile over the persisted `SandboxState` machine (ADR 0005, ADR 0010) | Invariants approved 2026-12-03. Current code: 5/6 invariants violated. Fixed model: exhaustively verified (TLC) |
+| [`sandbox_lifecycle.qnt`](./sandbox_lifecycle.qnt) | `FleetEngine` create / start / stop / snapshot / destroy / reconcile over the persisted `SandboxState` machine (ADR 0005, ADR 0010) | Invariants approved 2026-12-03. Current code: 5/6 invariants violated. Fixed model: exhaustively verified (TLC). Engine conforms on replayed traces |
 
 `sandbox_lifecycle.qnt` is parameterised by `FIX_*` flags and the scope (`SIDS`, `TASKS`, `MAX_VMS`), and has three instances:
 
@@ -106,14 +106,54 @@ Each fix is necessary: with either one off, TLC finds a violation at the exhaust
 
 **Implementation status:** both fixes are implemented.
 
-- **`FIX_VERSIONED_CAS`:** `SandboxStore::transition_if_version`, SQLite schema v5. Engine tests in `crates/fleet-engine/src/engine.rs` (`lifecycle_races`) replay F1-F4.
+- **`FIX_VERSIONED_CAS`:** `SandboxStore::transition_if_version`, SQLite schema v5. Engine tests in `crates/fleet-engine/src/engine.rs` (`lifecycle_races`) reproduce F1-F4.
 - **`FIX_SHIM_REGISTERS_IN_SANDBOX_DIR`:**
   - Code: `fleet_vmm::registration`, `fleet-shim --sandbox-dir`, `fleet_storage::dir_lock`, `VmDriver::stop_registered`, `FleetEngine::release_storage`.
   - Tests: `vm_registration` in `engine.rs` covers F3, F5 and F6. `bins/fleet-shim/tests/shim_e2e.rs` checks the lock against the real shim binary.
 
-The spec traces are not yet replayed against the engine (model-based testing).
-
 The fixes are specified in [ADR 0013](../docs/decision/0013-versioned-compare-and-swap-for-sandbox-rows.md) (`FIX_VERSIONED_CAS`, store schema) and [ADR 0014](../docs/decision/0014-shim-self-registration-and-sandbox-directory-lock.md) (`FIX_SHIM_REGISTERS_IN_SANDBOX_DIR`, shim on-disk contract and reconciler recovery).
+
+## Conformance: replaying spec traces against the engine
+
+TLC checks the design. `crates/fleet-engine/tests/spec_trace_replay.rs` checks that the engine implements it: it replays traces of `sandbox_lifecycle_fixed.qnt` against the real `FleetEngine` and fails at the first step where the engine's state differs from the spec's.
+
+- **How a trace is driven:** each in-flight spec request is a real engine call (`create`, `start`, `stop`, `snapshot`, `destroy`, `reconcile`) in its own tokio task. The drivers it calls pause it where the spec splits that operation into steps (storage preparation, before and after the VM boots, `driver.stop`, networking detach, after the reconciler's read, `sync_fs`). The harness then releases requests, crashes VMs (`vmCrash`) and drops requests (`engineCrash`) in trace order, with the outcome (success or failure) that the trace picked.
+- **What runs for real:** the engine, both stores (in-memory and SQLite, one test each), local storage with its directory lock, and the shim registration lock (`fleet_vmm::registration`). The test doubles are the VMs (a pid table whose entries hold a real registration lock) and a network driver that attaches nothing.
+- **What is compared after every step:**
+  - per sandbox, whether the row exists, and its state, VM handle and secret flag;
+  - per sandbox, whether its version changed (the values differ because the engine's counter is shared by all rows, so only the fact of a change is compared);
+  - per sandbox, whether its directory exists;
+  - which VMs are running;
+  - which requests are in flight, and where each is paused.
+
+  The legal-transition, one-VM-per-sandbox, no-VM-without-disk and live-state-has-handle invariants are also checked on the engine's own state.
+- **The corpus:** [`traces/`](./traces). Random runs rarely hit the races the fixes are for, so [`traces/generate.sh`](./traces/generate.sh) samples a large pool and keeps plain runs plus runs that contain one of three races, judged on the spec's own state:
+  - `reconcile`: a stale reconcile loses its write while the listed VM still runs (F4);
+  - `aba`: a versioned write loses although the row is back in the state the writer expects;
+  - `sweep`: a VM that no row records and no request owns is stopped by a directory sweep.
+
+**Mutation check.** With each fix undone in turn, the committed corpus finds the bug:
+
+| Mutation | Traces that diverge (of 17) |
+|---|---|
+| Store ignores the version in `transition_if_version` | 5 |
+| `stop_registered_vms` does nothing | 5 |
+| Reconciler stops the listed VM before its write wins | 2 |
+| An abandoned `create` deletes storage even when the row still exists | 5 |
+
+```sh
+# Replay the committed corpus (part of `cargo test`)
+cargo test -p fleet-engine --test spec_trace_replay
+
+# Regenerate the corpus (quint + jq; ~3 min)
+specs/traces/generate.sh
+
+# Replay a larger, throwaway corpus
+specs/traces/generate.sh 3000 100 0x1234 /tmp/fleet-traces 50
+FLEET_SPEC_TRACES=/tmp/fleet-traces cargo test -p fleet-engine --test spec_trace_replay
+```
+
+The spec changes first, the corpus is regenerated from it, and the replay must pass again.
 
 ## Not modelled yet
 
