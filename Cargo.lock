@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "fleet-proto",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "fleet-core",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "fleet-proto",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "fleet-core",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-mcp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "clap",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-net"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "fleet-core",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "clap",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-shim"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "fleet-core",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-storage"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "flate2",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-vmm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "fleet-core",
