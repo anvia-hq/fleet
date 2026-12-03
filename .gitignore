@@ -4,3 +4,4 @@
 /dist
 .changes-verification-receipt.json
 .zstack-state.json
+/specs/_apalache-out
