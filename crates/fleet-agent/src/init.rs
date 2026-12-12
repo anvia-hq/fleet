@@ -12,12 +12,14 @@ pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
 #[cfg(target_os = "linux")]
 const GUEST_HOSTS_PATH: &str = "/etc/hosts";
 
-/// Ensures `path` (normally `/etc/hosts`) maps `localhost` to `127.0.0.1` and `::1`.
+/// Ensures `path` (normally `/etc/hosts`) maps `localhost` to `127.0.0.1`.
 ///
 /// Exported OCI rootfs images commonly ship an empty or absent `/etc/hosts` because container
 /// runtimes bind-mount it at start time. Inside microVMs where raw UDP DNS is disabled, a missing
 /// loopback entry causes `getaddrinfo("localhost")` / `dns.lookup("localhost")` to fail with
-/// `EAI_AGAIN`.
+/// `EAI_AGAIN`. We intentionally do not alias `localhost` to `::1` because minimal Firecracker
+/// kernels often disable IPv6 on `lo`, which makes `listen("localhost")` fail with `EADDRNOTAVAIL`
+/// when `getaddrinfo` prefers `::1`.
 pub fn ensure_hosts_file(path: &Path) -> io::Result<()> {
     let existing = match fs::read_to_string(path) {
         Ok(content) => content,
@@ -26,7 +28,7 @@ pub fn ensure_hosts_file(path: &Path) -> io::Result<()> {
     };
 
     let has_ipv4 = has_host_mapping(&existing, "127.0.0.1", "localhost");
-    let has_ipv6 = has_host_mapping(&existing, "::1", "localhost");
+    let has_ipv6 = has_host_mapping(&existing, "::1", "ip6-localhost");
     if has_ipv4 && has_ipv6 {
         return Ok(());
     }
@@ -43,7 +45,7 @@ pub fn ensure_hosts_file(path: &Path) -> io::Result<()> {
         updated.push_str("127.0.0.1 localhost\n");
     }
     if !has_ipv6 {
-        updated.push_str("::1 localhost ip6-localhost ip6-loopback\n");
+        updated.push_str("::1 ip6-localhost ip6-loopback\n");
     }
 
     fs::write(path, updated)
@@ -318,7 +320,7 @@ mod tests {
         ensure_hosts_file(&missing)?;
         let content = fs::read_to_string(&missing)?;
         assert!(content.contains("127.0.0.1 localhost\n"));
-        assert!(content.contains("::1 localhost ip6-localhost ip6-loopback\n"));
+        assert!(content.contains("::1 ip6-localhost ip6-loopback\n"));
         let _ = fs::remove_file(&missing);
 
         let empty = temp_hosts_path("empty");
@@ -327,7 +329,7 @@ mod tests {
         let content = fs::read_to_string(&empty)?;
         assert_eq!(
             content,
-            "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+            "127.0.0.1 localhost\n::1 ip6-localhost ip6-loopback\n"
         );
         let _ = fs::remove_file(&empty);
         Ok(())
@@ -342,7 +344,7 @@ mod tests {
         let once = fs::read_to_string(&path)?;
         assert_eq!(
             once,
-            "# 127.0.0.1 localhost\n10.0.0.5 custom.internal\n127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+            "# 127.0.0.1 localhost\n10.0.0.5 custom.internal\n127.0.0.1 localhost\n::1 ip6-localhost ip6-loopback\n"
         );
 
         ensure_hosts_file(&path)?;
@@ -362,7 +364,7 @@ mod tests {
         let content = fs::read_to_string(&path)?;
         assert_eq!(
             content,
-            "127.0.0.1\tlocalhost.localdomain localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+            "127.0.0.1\tlocalhost.localdomain localhost\n::1 ip6-localhost ip6-loopback\n"
         );
 
         let _ = fs::remove_file(&path);
