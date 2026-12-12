@@ -108,6 +108,9 @@ pub fn bootstrap_pid1(workspace_tag: Option<&str>) -> Result<Option<PathBuf>, St
         if std::process::id() == 1 {
             info!("fleet-agent initialized as guest PID 1");
             linux_sys::ensure_base_mounts();
+            if let Err(err) = linux_sys::ensure_loopback_up() {
+                warn!(error = %err, "failed to bring up guest loopback interface");
+            }
         }
         // Ensure `/dev/pts` is mounted even when launched as PID 2 under libkrun's `/init.krun`
         // so interactive PTY allocation (`posix_openpt` / `/dev/pts/N`) always works.
@@ -220,6 +223,48 @@ mod linux_sys {
     pub(super) fn ensure_devpts_mount() {
         let _ = fs::create_dir_all("/dev/pts");
         let _ = do_mount("devpts", "/dev/pts", "devpts");
+    }
+
+    pub(super) fn ensure_loopback_up() -> io::Result<()> {
+        // SAFETY: Standard Linux `AF_INET` datagram socket used solely for `SIOCGIFFLAGS`/`SIOCSIFFLAGS`.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let res = (|| {
+            // SAFETY: Zero-initialized `ifreq` is valid for ioctl interface flag queries.
+            let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+            ifr.ifr_name[0] = b'l' as libc::c_char;
+            ifr.ifr_name[1] = b'o' as libc::c_char;
+
+            // SAFETY: `fd` is a valid AF_INET socket and `ifr` points to a valid `ifreq`.
+            if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut ifr) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: `ifr_ifru.ifru_flags` is the active union member after `SIOCGIFFLAGS`.
+            let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+            if (i32::from(flags) & libc::IFF_UP) != 0 {
+                return Ok(());
+            }
+
+            ifr.ifr_ifru.ifru_flags =
+                (i32::from(flags) | libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+
+            // SAFETY: `fd` is a valid AF_INET socket and `ifr` holds updated flags for `lo`.
+            if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            Ok(())
+        })();
+
+        // SAFETY: `fd` was opened above and is closed exactly once.
+        unsafe {
+            libc::close(fd);
+        }
+        res
     }
 
     pub(super) fn mount_virtiofs(tag: &str, target: &str) -> io::Result<()> {
