@@ -239,7 +239,9 @@ mod linux_sys {
             ifr.ifr_name[1] = b'o' as libc::c_char;
 
             // SAFETY: `fd` is a valid AF_INET socket and `ifr` points to a valid `ifreq`.
-            if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut ifr) } < 0 {
+            #[allow(clippy::unnecessary_cast)]
+            let get_rc = unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &mut ifr) };
+            if get_rc < 0 {
                 return Err(io::Error::last_os_error());
             }
 
@@ -253,7 +255,9 @@ mod linux_sys {
                 (i32::from(flags) | libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
 
             // SAFETY: `fd` is a valid AF_INET socket and `ifr` holds updated flags for `lo`.
-            if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr) } < 0 {
+            #[allow(clippy::unnecessary_cast)]
+            let set_rc = unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &ifr) };
+            if set_rc < 0 {
                 return Err(io::Error::last_os_error());
             }
 
