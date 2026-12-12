@@ -225,8 +225,8 @@ fi
 if ! grep -Eq '^[[:space:]]*127\.0\.0\.1[[:space:]].*\blocalhost\b' "${HOSTS_FILE}" 2>/dev/null; then
   printf '127.0.0.1 localhost\n' >> "${HOSTS_FILE}"
 fi
-if ! grep -Eq '^[[:space:]]*::1[[:space:]].*\blocalhost\b' "${HOSTS_FILE}" 2>/dev/null; then
-  printf '::1 localhost ip6-localhost ip6-loopback\n' >> "${HOSTS_FILE}"
+if ! grep -Eq '^[[:space:]]*::1[[:space:]].*\bip6-localhost\b' "${HOSTS_FILE}" 2>/dev/null; then
+  printf '::1 ip6-localhost ip6-loopback\n' >> "${HOSTS_FILE}"
 fi
 chmod 0644 -- "${HOSTS_FILE}"
 
