@@ -593,6 +593,9 @@ where
             cmd.current_dir(default_dir);
         }
     }
+    if std::env::var_os("PATH").is_none() && !req.env.contains_key("PATH") {
+        cmd.env("PATH", crate::init::DEFAULT_GUEST_PATH);
+    }
     if !req.env.is_empty() {
         cmd.envs(&req.env);
     }

@@ -357,6 +357,9 @@ mod unix_pty {
             }
         }
 
+        if std::env::var_os("PATH").is_none() && !req.env.contains_key("PATH") {
+            cmd.env("PATH", crate::init::DEFAULT_GUEST_PATH);
+        }
         if let Some(term) = &req.term {
             if !req.env.contains_key("TERM") {
                 cmd.env("TERM", term);
