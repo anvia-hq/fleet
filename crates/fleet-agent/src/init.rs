@@ -1,9 +1,64 @@
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use tracing::info;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 /// Default guest mount point for the isolated CoW workspace `virtiofs` share.
 pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
+
+#[cfg(target_os = "linux")]
+const GUEST_HOSTS_PATH: &str = "/etc/hosts";
+
+/// Ensures `path` (normally `/etc/hosts`) maps `localhost` to `127.0.0.1` and `::1`.
+///
+/// Exported OCI rootfs images commonly ship an empty or absent `/etc/hosts` because container
+/// runtimes bind-mount it at start time. Inside microVMs where raw UDP DNS is disabled, a missing
+/// loopback entry causes `getaddrinfo("localhost")` / `dns.lookup("localhost")` to fail with
+/// `EAI_AGAIN`.
+pub fn ensure_hosts_file(path: &Path) -> io::Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+
+    let has_ipv4 = has_host_mapping(&existing, "127.0.0.1", "localhost");
+    let has_ipv6 = has_host_mapping(&existing, "::1", "localhost");
+    if has_ipv4 && has_ipv6 {
+        return Ok(());
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !has_ipv4 {
+        updated.push_str("127.0.0.1 localhost\n");
+    }
+    if !has_ipv6 {
+        updated.push_str("::1 localhost ip6-localhost ip6-loopback\n");
+    }
+
+    fs::write(path, updated)
+}
+
+fn has_host_mapping(contents: &str, expected_ip: &str, expected_host: &str) -> bool {
+    contents.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let mut fields = trimmed.split_whitespace();
+        let Some(ip) = fields.next() else {
+            return false;
+        };
+        ip == expected_ip && fields.any(|host| host.eq_ignore_ascii_case(expected_host))
+    })
+}
 
 /// RAII guard tracking direct child PIDs owned by `handle_exec`/`run_sync_fs` so PID 1's
 /// orphan zombie reaper never steals their exit status via `waitpid(-1)`.
@@ -55,6 +110,9 @@ pub fn bootstrap_pid1(workspace_tag: Option<&str>) -> Result<Option<PathBuf>, St
         // Ensure `/dev/pts` is mounted even when launched as PID 2 under libkrun's `/init.krun`
         // so interactive PTY allocation (`posix_openpt` / `/dev/pts/N`) always works.
         linux_sys::ensure_devpts_mount();
+        if let Err(err) = ensure_hosts_file(Path::new(GUEST_HOSTS_PATH)) {
+            warn!(error = %err, path = GUEST_HOSTS_PATH, "failed to populate guest /etc/hosts");
+        }
         if let Some(tag) = workspace_tag {
             linux_sys::mount_virtiofs(tag, GUEST_WORKSPACE_DIR).map_err(|err| {
                 format!(
@@ -235,5 +293,79 @@ mod linux_sys {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_hosts_path(label: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "fleet-agent-hosts-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn populates_empty_and_missing_hosts_file() -> io::Result<()> {
+        let missing = temp_hosts_path("missing");
+        let _ = fs::remove_file(&missing);
+        ensure_hosts_file(&missing)?;
+        let content = fs::read_to_string(&missing)?;
+        assert!(content.contains("127.0.0.1 localhost\n"));
+        assert!(content.contains("::1 localhost ip6-localhost ip6-loopback\n"));
+        let _ = fs::remove_file(&missing);
+
+        let empty = temp_hosts_path("empty");
+        fs::write(&empty, "")?;
+        ensure_hosts_file(&empty)?;
+        let content = fs::read_to_string(&empty)?;
+        assert_eq!(
+            content,
+            "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+        );
+        let _ = fs::remove_file(&empty);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_existing_entries_and_is_idempotent() -> io::Result<()> {
+        let path = temp_hosts_path("preserve");
+        fs::write(&path, "# 127.0.0.1 localhost\n10.0.0.5 custom.internal")?;
+
+        ensure_hosts_file(&path)?;
+        let once = fs::read_to_string(&path)?;
+        assert_eq!(
+            once,
+            "# 127.0.0.1 localhost\n10.0.0.5 custom.internal\n127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+        );
+
+        ensure_hosts_file(&path)?;
+        let twice = fs::read_to_string(&path)?;
+        assert_eq!(twice, once);
+
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn adds_only_missing_address_family() -> io::Result<()> {
+        let path = temp_hosts_path("v4only");
+        fs::write(&path, "127.0.0.1\tlocalhost.localdomain localhost\n")?;
+
+        ensure_hosts_file(&path)?;
+        let content = fs::read_to_string(&path)?;
+        assert_eq!(
+            content,
+            "127.0.0.1\tlocalhost.localdomain localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+        );
+
+        let _ = fs::remove_file(&path);
+        Ok(())
     }
 }

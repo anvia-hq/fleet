@@ -209,6 +209,27 @@ if [[ -d "${STAGE_DIR}/etc" ]]; then
 fi
 mkdir -p -- "${STAGE_DIR}/etc/fleet" "${STAGE_DIR}/workspace"
 
+# Ensure /etc/hosts maps localhost to loopback (OCI images often ship a 0-byte /etc/hosts).
+HOSTS_FILE="${STAGE_DIR}/etc/hosts"
+if [[ -L "${HOSTS_FILE}" ]]; then
+  echo "ERROR: refusing to follow symlink at /etc/hosts inside rootfs." >&2
+  exit 1
+fi
+if [[ -d "${HOSTS_FILE}" ]]; then
+  echo "ERROR: expected regular file at /etc/hosts inside rootfs." >&2
+  exit 1
+fi
+if [[ -f "${HOSTS_FILE}" ]]; then
+  chmod u+w -- "${HOSTS_FILE}"
+fi
+if ! grep -Eq '^[[:space:]]*127\.0\.0\.1[[:space:]].*\blocalhost\b' "${HOSTS_FILE}" 2>/dev/null; then
+  printf '127.0.0.1 localhost\n' >> "${HOSTS_FILE}"
+fi
+if ! grep -Eq '^[[:space:]]*::1[[:space:]].*\blocalhost\b' "${HOSTS_FILE}" 2>/dev/null; then
+  printf '::1 localhost ip6-localhost ip6-loopback\n' >> "${HOSTS_FILE}"
+fi
+chmod 0644 -- "${HOSTS_FILE}"
+
 TMP_IMG="$(mktemp "${OUT_DIR}/.${OUT_NAME}.XXXXXX")"
 dd if=/dev/zero of="${TMP_IMG}" bs=1048576 count=0 seek="${SIZE_MB}" status=none
 "${MKE2FS_BIN}" -t ext4 -q -F -L "${LABEL}" -d "${STAGE_DIR}" "${TMP_IMG}"
