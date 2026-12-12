@@ -9,6 +9,9 @@ use tracing::warn;
 /// Default guest mount point for the isolated CoW workspace `virtiofs` share.
 pub const GUEST_WORKSPACE_DIR: &str = "/workspace";
 
+/// Default `PATH` exported to guest processes when PID 1 starts without one.
+pub const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 #[cfg(target_os = "linux")]
 const GUEST_HOSTS_PATH: &str = "/etc/hosts";
 

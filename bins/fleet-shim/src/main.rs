@@ -42,7 +42,6 @@ const GUEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_GUEST_EXEC_TIMEOUT: Duration = Duration::from_secs(65);
 const EXEC_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 const MAX_EXEC_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
-#[cfg(feature = "libkrun")]
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -380,8 +379,12 @@ async fn run_libkrun_shim(
 
 async fn run_firecracker_shim(
     args: Args,
-    guest_env: BTreeMap<String, String>,
+    mut guest_env: BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    guest_env
+        .entry("PATH".to_string())
+        .or_insert_with(|| DEFAULT_GUEST_PATH.to_string());
+
     let (listener, mut vm) = start_firecracker_vm(FirecrackerSupervisorConfig {
         sandbox_id: args.sandbox_id.clone(),
         socket: args.socket.clone(),
