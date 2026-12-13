@@ -23,13 +23,16 @@ use crate::secrets::{ResponseScrubber, SecretPolicyError, SecretVault};
 use crate::ssrf::ConnectError;
 use crate::tls::{SandboxCa, build_upstream_tls_connector};
 
-const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 256;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Raw `CONNECT` tunnels and WebSocket upgrades live as long as bytes keep flowing; they are
 /// reaped after this much silence.
 const DEFAULT_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+/// Once one side of a tunnel closes, bound how long we wait for the remaining peer to drain or
+/// close so half-closed keep-alive sockets cannot pin proxy permits for the full idle window.
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const DEFAULT_ALLOWED_CONNECT_PORT: u16 = 443;
 
@@ -735,8 +738,18 @@ async fn write_within<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8], limit:
 
 /// Copies bytes both ways until both directions finish, an I/O error occurs, or neither side has
 /// sent anything for `idle`. Activity in either direction resets the timer, so a WebSocket that
-/// pings stays up indefinitely while a dead peer is reaped.
+/// pings stays up indefinitely while a dead peer is reaped. Once one side closes, the remaining
+/// direction uses `idle.min(HALF_CLOSE_IDLE_TIMEOUT)` so half-closed keep-alive tunnels release
+/// their connection permits promptly.
 async fn relay_with_idle_timeout<A, B>(a: &mut A, b: &mut B, idle: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_with_timeouts(a, b, idle, idle.min(HALF_CLOSE_IDLE_TIMEOUT)).await;
+}
+
+async fn relay_with_timeouts<A, B>(a: &mut A, b: &mut B, idle: Duration, half_close_idle: Duration)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -745,27 +758,34 @@ where
     let mut buf_b = vec![0u8; 16 * 1024];
     let (mut a_open, mut b_open) = (true, true);
     while a_open || b_open {
-        let deadline = tokio::time::sleep(idle);
+        let step_idle = if a_open && b_open {
+            idle
+        } else {
+            half_close_idle
+        };
+        let deadline = tokio::time::sleep(step_idle);
         tokio::pin!(deadline);
         tokio::select! {
             read = a.read(&mut buf_a), if a_open => match read {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     a_open = false;
-                    let _ = b.shutdown().await;
+                    let _ = timeout(WRITE_TIMEOUT, b.shutdown()).await;
                 }
+                Err(_) => return,
                 Ok(n) => {
-                    if !write_within(b, &buf_a[..n], idle).await {
+                    if !write_within(b, &buf_a[..n], step_idle).await {
                         return;
                     }
                 }
             },
             read = b.read(&mut buf_b), if b_open => match read {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     b_open = false;
-                    let _ = a.shutdown().await;
+                    let _ = timeout(WRITE_TIMEOUT, a.shutdown()).await;
                 }
+                Err(_) => return,
                 Ok(n) => {
-                    if !write_within(a, &buf_b[..n], idle).await {
+                    if !write_within(a, &buf_b[..n], step_idle).await {
                         return;
                     }
                 }
@@ -1330,6 +1350,30 @@ mod tests {
 
         proxy.shutdown().await;
         upstream_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_half_close_timeout_reaps_silent_upstream_before_full_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut client_side, mut relay_client) = tokio::io::duplex(1024);
+        let (mut relay_upstream, _silent_upstream) = tokio::io::duplex(1024);
+
+        client_side.write_all(b"hello").await?;
+        drop(client_side);
+
+        timeout(
+            Duration::from_secs(1),
+            relay_with_timeouts(
+                &mut relay_client,
+                &mut relay_upstream,
+                Duration::from_secs(30),
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .map_err(|_| "relay waited for full idle timeout instead of half-close timeout")?;
+
         Ok(())
     }
 }

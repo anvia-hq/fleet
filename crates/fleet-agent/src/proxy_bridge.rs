@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -13,8 +13,13 @@ use tracing::{debug, info, warn};
 /// Default guest-local TCP port forwarded over `virtio-vsock` to host `fleet-net` proxy.
 pub const GUEST_PROXY_LISTEN_PORT: u16 = 18080;
 
-const MAX_CONCURRENT_PROXY_STREAMS: usize = 64;
+const MAX_CONCURRENT_PROXY_STREAMS: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Firecracker's `virtio-vsock` Unix-socket bridge does not propagate half-close (`SHUT_WR`) as
+/// EOF to the host until both directions are closed. Bound how long a half-closed stream may sit
+/// silent before full teardown so exited guest clients cannot pin bridge slots indefinitely.
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Bridges guest loopback TCP (`127.0.0.1:<listen_port>`) to a host Unix socket (for dev/tests).
@@ -101,7 +106,11 @@ where
                                     }
                                 };
                                 tokio::select! {
-                                    _ = tokio::io::copy_bidirectional(&mut guest_tcp, &mut upstream) => {}
+                                    _ = relay_with_half_close_timeout(
+                                        &mut guest_tcp,
+                                        &mut upstream,
+                                        HALF_CLOSE_DRAIN_TIMEOUT,
+                                    ) => {}
                                     _ = conn_shutdown.changed() => {}
                                 }
                             });
@@ -115,6 +124,58 @@ where
             }
         }
     })
+}
+
+async fn write_within<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8], limit: Duration) -> bool {
+    timeout(limit, async {
+        writer.write_all(data).await?;
+        writer.flush().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+async fn relay_with_half_close_timeout<A, B>(a: &mut A, b: &mut B, half_close_timeout: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buf_a = vec![0u8; 16 * 1024];
+    let mut buf_b = vec![0u8; 16 * 1024];
+    let (mut a_open, mut b_open) = (true, true);
+
+    while a_open || b_open {
+        let half_closed = !a_open || !b_open;
+        let drain_deadline = tokio::time::sleep(half_close_timeout);
+        tokio::pin!(drain_deadline);
+        tokio::select! {
+            read = a.read(&mut buf_a), if a_open => match read {
+                Ok(0) => {
+                    a_open = false;
+                    let _ = timeout(WRITE_TIMEOUT, b.shutdown()).await;
+                }
+                Err(_) => return,
+                Ok(n) => {
+                    if !write_within(b, &buf_a[..n], WRITE_TIMEOUT).await {
+                        return;
+                    }
+                }
+            },
+            read = b.read(&mut buf_b), if b_open => match read {
+                Ok(0) => {
+                    b_open = false;
+                    let _ = timeout(WRITE_TIMEOUT, a.shutdown()).await;
+                }
+                Err(_) => return,
+                Ok(n) => {
+                    if !write_within(a, &buf_b[..n], WRITE_TIMEOUT).await {
+                        return;
+                    }
+                }
+            },
+            () = &mut drain_deadline, if half_closed => return,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +220,31 @@ mod tests {
         let _ = bridge_task.await;
         let _ = echo_task.await;
         let _ = std::fs::remove_file(&sock_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn half_closed_stream_reaps_silent_peer_promptly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut guest_client, mut bridge_guest) = tokio::io::duplex(1024);
+        let (mut bridge_vsock, _silent_host) = tokio::io::duplex(1024);
+
+        // Guest sends bytes then closes; the peer never closes back (matching Firecracker vsock
+        // half-close behavior). The relay must still terminate after the half-close drain timeout.
+        guest_client.write_all(b"ping").await?;
+        drop(guest_client);
+
+        timeout(
+            Duration::from_secs(1),
+            relay_with_half_close_timeout(
+                &mut bridge_guest,
+                &mut bridge_vsock,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .map_err(|_| "relay hung after guest half-close")?;
+
         Ok(())
     }
 }
